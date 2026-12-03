@@ -62,6 +62,16 @@ func TestAdminExplicitUpgradeUsesExistingOwnerAndBackup(t *testing.T) {
 	if err := run(); err != nil {
 		t.Fatal(err)
 	}
+	backup15 := filepath.Join(backupDir, "before15.db")
+	os.Args = []string{"storage-admin", "upgrade-coredata-14-to-15", "-db", path, "-manifest", manifestPath, "-destination", backup15}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	backupCompact := filepath.Join(backupDir, "precompact.db")
+	os.Args = []string{"storage-admin", "compact", "-db", path, "-manifest", manifestPath, "-destination", backupCompact}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
 	db, err := engine.Open(t.Context(), engine.Config{Path: path, Manifest: manifest, Modules: registry.Compiled()})
 	if err != nil {
 		t.Fatalf("normal reopen after CLI upgrade: %v", err)

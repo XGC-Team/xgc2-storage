@@ -96,11 +96,16 @@ func configurationResourceCatalogSelector(scope string, q model.ConfigurationCat
 
 const configurationResourceCatalogColumns = `r.id,coalesce(r.namespace_id,''),r.name,r.name_key,r.revision,r.main_commit_id,r.archived,r.origin_resource_id,r.origin_commit_id,r.body,
 coalesce(b.id,''),coalesce(b.resource_id,''),coalesce(b.name_key,''),coalesce(b.head_commit_id,''),coalesce(b.revision,0),coalesce(b.body,X''),
-coalesce(s.id,''),coalesce(s.resource_id,''),coalesce(s.branch_id,''),coalesce(s.version,0),coalesce(s.source_commit_id,''),coalesce(s.content_digest,''),coalesce(s.payload,X''),coalesce(s.manifest,X''),coalesce(s.identity_json,X''),coalesce(s.catalog_summary_json,X''),coalesce(s.body,X'')`
+coalesce(s.id,''),coalesce(s.resource_id,''),coalesce(s.branch_id,''),coalesce(s.version,0),coalesce(s.source_commit_id,''),coalesce(s.content_digest,''),coalesce(sb.payload,X''),coalesce(sb.manifest,X''),sb.content_digest IS NOT NULL,coalesce(s.identity_json,X''),coalesce(s.catalog_summary_json,X''),coalesce(s.body,X'')`
 
-const configurationResourceCatalogJoin = `
+const configurationResourceCatalogBaseJoin = `
 LEFT JOIN core_branches b ON b.scope=r.scope AND b.domain=r.domain AND b.resource_id=r.id AND b.name_key='main' AND coalesce(json_extract(CAST(b.body AS TEXT),'$.archived_at'),'')=''
-LEFT JOIN core_snapshots s ON s.scope=r.scope AND s.domain=r.domain AND s.resource_id=r.id AND s.id=r.main_commit_id WHERE `
+LEFT JOIN core_snapshots s ON s.scope=r.scope AND s.domain=r.domain AND s.resource_id=r.id AND s.id=r.main_commit_id`
+
+const configurationResourceCatalogJoin = configurationResourceCatalogBaseJoin + ` WHERE `
+
+const configurationResourceSnapshotCatalogJoin = configurationResourceCatalogBaseJoin + `
+LEFT JOIN core_snapshot_blobs sb ON sb.scope=s.scope AND sb.content_digest=s.content_digest WHERE `
 
 // Fix the access path at the query owner. Otherwise SQLite may choose the full
 // namespace index for a live page and walk arbitrarily many archived siblings.
@@ -119,7 +124,7 @@ func configurationResourceCatalogTable(q model.ConfigurationCatalogRead) string 
 }
 
 func configurationResourceCatalogQuery(q model.ConfigurationCatalogRead, predicate string) string {
-	return "SELECT " + configurationResourceCatalogColumns + " FROM " + configurationResourceCatalogTable(q) + configurationResourceCatalogJoin + predicate + " ORDER BY r.id LIMIT ? OFFSET ?"
+	return "SELECT " + configurationResourceCatalogColumns + " FROM " + configurationResourceCatalogTable(q) + configurationResourceSnapshotCatalogJoin + predicate + " ORDER BY r.id LIMIT ? OFFSET ?"
 }
 
 func configurationResourceCatalogReferencesQuery(q model.ConfigurationCatalogRead, predicate string) string {
@@ -164,13 +169,17 @@ func configurationResourceCatalog(ctx context.Context, tx *sql.Tx, scope string,
 		var branch model.ConfigurationBranch
 		var commit model.ConfigurationCommit
 		var resourceBody, branchBody, commitBody []byte
-		var archived bool
+		var archived, blobPresent bool
 		err = rows.Scan(&resource.ID, &resource.NamespaceID, &resource.Name, &resource.NameKey, &resource.Revision, &resource.MainCommitID, &archived, &resource.OriginResourceID, &resource.OriginCommitID, &resourceBody,
 			&branch.ID, &branch.ResourceID, &branch.NameKey, &branch.HeadCommitID, &branch.Revision, &branchBody,
-			&commit.ID, &commit.ResourceID, &commit.BranchID, &commit.Version, &commit.SourceCommitID, &commit.ContentDigest, &snapshot.Payload, &snapshot.Manifest, &snapshot.Identity, &snapshot.CatalogSummary, &commitBody)
+			&commit.ID, &commit.ResourceID, &commit.BranchID, &commit.Version, &commit.SourceCommitID, &commit.ContentDigest, &snapshot.Payload, &snapshot.Manifest, &blobPresent, &snapshot.Identity, &snapshot.CatalogSummary, &commitBody)
 		if err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if commit.ID != "" && !blobPresent {
+			rows.Close()
+			return nil, failure("data_loss", "snapshot content blob is missing")
 		}
 		selectedBytes += len(resourceBody) + len(branchBody) + len(commitBody) + len(snapshot.Payload) + len(snapshot.Manifest) + len(snapshot.Identity) + len(snapshot.CatalogSummary)
 		if len(out) == limit || selectedBytes > MaxResponseBytes {

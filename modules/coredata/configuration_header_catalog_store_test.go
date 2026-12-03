@@ -102,7 +102,7 @@ func TestResourceHeadersOwnerPagesAndUnusedPayloadCorruption(t *testing.T) {
 		t.Fatal("archive selection changed")
 	}
 
-	f.exec(t, `UPDATE core_snapshots SET payload=? WHERE id='asset-00-0-v1'`, []byte(`{"identity":{"active":true},"body":{"graph":"tampered"}}`))
+	f.exec(t, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id='asset-00-0-v1')`, []byte(`{"identity":{"active":true},"body":{"graph":"tampered"}}`))
 	if len(read(nil, 0, 0, false)) != len(expected)-1 {
 		t.Fatal("unused corrupted body changed headers")
 	}
@@ -168,7 +168,7 @@ func TestHistoricalReadUsesCurrentMainProjectionWithoutOpeningItsPayload(t *test
 	if _, err := f.core.CommitResource(f.ctx, commit); err != nil {
 		t.Fatal(err)
 	}
-	f.exec(t, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte(`not valid JSON`), commit.CommitID)
+	f.exec(t, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte(`not valid JSON`), commit.CommitID)
 	historical, err := f.core.ReadResource(f.ctx, model.ConfigurationResourceRead{Domain: f.domain, ResourceID: "historical", CommitID: create.CommitID})
 	if err != nil || historical.Head.Commit.ID != create.CommitID || historical.CurrentMain.Branch.CommitID != commit.CommitID || string(historical.CurrentMain.Identity) != string(commit.Snapshot.Identity) {
 		t.Fatalf("historical read opened unrelated main payload: %+v %v", historical.CurrentMain, err)
@@ -176,7 +176,7 @@ func TestHistoricalReadUsesCurrentMainProjectionWithoutOpeningItsPayload(t *test
 	if _, err = f.core.ReadResource(f.ctx, model.ConfigurationResourceRead{Domain: f.domain, ResourceID: "historical", Branch: "main"}); err == nil {
 		t.Fatal("exact main detail accepted a corrupt body")
 	}
-	f.exec(t, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte(`also corrupt`), create.CommitID)
+	f.exec(t, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte(`also corrupt`), create.CommitID)
 	identity, err := f.core.ReadCommitIdentity(f.ctx, f.domain, create.CommitID)
 	if err != nil || identity.Commit.ID != create.CommitID || string(identity.Identity) != string(create.Snapshot.Identity) || identity.CurrentMain.Branch.CommitID != commit.CommitID {
 		t.Fatalf("identity point opened a frozen payload: %+v %v", identity, err)

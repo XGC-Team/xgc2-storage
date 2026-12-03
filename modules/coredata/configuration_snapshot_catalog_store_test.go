@@ -145,7 +145,7 @@ func TestResourceCatalogRejectsCorruptionAndOverflowWithoutPartialResult(t *test
 			}
 			switch scenario {
 			case "payload":
-				f.exec(t, `UPDATE core_snapshots SET payload=? WHERE id='second-v1'`, []byte(`{"identity":{"active":true},"body":{"value":"tampered"}}`))
+				f.exec(t, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id='second-v1')`, []byte(`{"identity":{"active":true},"body":{"value":"tampered"}}`))
 			case "reference":
 				f.exec(t, `UPDATE core_references SET target_resource_id='first' WHERE commit_id='second-v1'`)
 			case "main":

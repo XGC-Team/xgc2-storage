@@ -30,11 +30,18 @@ ORDER BY q.ordinal`)
 	return query.String()
 }
 
+func pagedRecordHeadersQuery() string {
+	return `SELECT f.key,r.version,r.deleted,length(r.data),h.index_value
+FROM lookups f
+LEFT JOIN records r ON r.scope=f.scope AND r.collection=f.collection AND r.key=f.key
+LEFT JOIN lookups h INDEXED BY lookups_by_key
+ON h.scope=f.scope AND h.collection=f.collection AND h.key=f.key AND h.index_name=?
+WHERE f.scope=? AND f.collection=? AND f.index_name=? AND f.index_value=? AND f.key>?
+ORDER BY f.key LIMIT ?`
+}
+
 func (s *Store) queryRecordHeaders(ctx context.Context, tx *sql.Tx, scope string, collection api.Collection, query api.Query, input *WriteInput, appendRecord func(*api.QueryResult, api.Record) error) (api.QueryResult, error) {
 	result := api.QueryResult{Collection: collection.ID, Records: []api.Record{}}
-	if len(query.Keys) == 0 || len(query.Keys) > api.MaxRows || query.Index != "" || len(query.Equal) != 0 || query.After != "" || query.Limit != 0 {
-		return result, fail("invalid_argument", "record header projection requires bounded exact keys only")
-	}
 	var index *api.Index
 	for i := range collection.Indexes {
 		if collection.Indexes[i].ID == query.HeaderIndex {
@@ -44,6 +51,12 @@ func (s *Store) queryRecordHeaders(ctx context.Context, tx *sql.Tx, scope string
 	}
 	if index == nil {
 		return result, fail("invalid_argument", "record header projection requires a declared index")
+	}
+	if len(query.Keys) == 0 && query.Index != "" {
+		return s.queryPagedRecordHeaders(ctx, tx, scope, collection, *index, query, input, appendRecord)
+	}
+	if len(query.Keys) == 0 || len(query.Keys) > api.MaxRows || query.Index != "" || len(query.Equal) != 0 || query.After != "" || query.Limit != 0 {
+		return result, fail("invalid_argument", "record header projection requires bounded exact keys or a live equality index page")
 	}
 	if err := input.Own(ctx, func() { query.Keys = append([]string(nil), query.Keys...) }); err != nil {
 		return result, err
@@ -83,8 +96,8 @@ func (s *Store) queryRecordHeaders(ctx context.Context, tx *sql.Tx, scope string
 			if record.Deleted {
 				maximum = max(maximum, 2) // A canonical tombstone stores {}.
 			}
-			if !deleted.Valid || !bytes.Valid || record.Header.Bytes < 0 || record.Header.Bytes > maximum {
-				return result, fail("data_loss", "record header length exceeds its declaration")
+			if !deleted.Valid || version.Int64 <= 0 || !bytes.Valid || record.Header.Bytes < 0 || record.Header.Bytes > maximum {
+				return result, fail("data_loss", "record header length or version is invalid")
 			}
 			if record.Deleted {
 				if tuple.Valid {
@@ -106,6 +119,103 @@ func (s *Store) queryRecordHeaders(ctx context.Context, tx *sql.Tx, scope string
 	}
 	if count != len(query.Keys) {
 		return result, fail("data_loss", "record header result omitted an exact key")
+	}
+	return result, nil
+}
+
+func (s *Store) queryPagedRecordHeaders(ctx context.Context, tx *sql.Tx, scope string, collection api.Collection, headerIndex api.Index, query api.Query, input *WriteInput, appendRecord func(*api.QueryResult, api.Record) error) (api.QueryResult, error) {
+	result := api.QueryResult{Collection: collection.ID, Records: []api.Record{}}
+	if query.After != "" && !key(query.After) {
+		return result, fail("invalid_argument", "invalid page key")
+	}
+	limit := query.Limit
+	if limit == 0 {
+		limit = 200
+	}
+	if limit < 1 || limit > api.MaxRows {
+		return result, fail("invalid_argument", "page limit outside 1..2048")
+	}
+	var filterIndex *api.Index
+	for i := range collection.Indexes {
+		if collection.Indexes[i].ID == query.Index {
+			filterIndex = &collection.Indexes[i]
+			break
+		}
+	}
+	if filterIndex == nil || len(query.Equal) != len(filterIndex.Fields) || query.IncludeDeleted {
+		return result, fail("invalid_argument", "registered scalar equality index required")
+	}
+	var equal []ownedEquality
+	var ownErr error
+	if err := input.Own(ctx, func() { equal, ownErr = ownSnapshotEquality(ctx, query.Equal) }); err != nil {
+		return result, err
+	}
+	if ownErr != nil {
+		return result, ownErr
+	}
+	data := map[string]any{}
+	for i, v := range equal {
+		var decoded any
+		switch v.kind {
+		case 0:
+			decoded = v.value
+		case '"':
+			decoded = strings.Repeat("x", maxIndexTupleBytes+1)
+		case '[', '{':
+			decoded = []any{}
+		default:
+			decoded = json.Number(strings.Repeat("1", maxIndexNumberBytes+1))
+		}
+		data[filterIndex.Fields[i]] = decoded
+	}
+	value, _, err := indexTuple(data, *filterIndex)
+	if err != nil {
+		return result, err
+	}
+	rows, err := tx.QueryContext(ctx, pagedRecordHeadersQuery(), headerIndex.ID, scope, collection.ID, query.Index, value, query.After, limit+1)
+	if err != nil {
+		return result, err
+	}
+	defer rows.Close()
+	count := 0
+	hasPrev := false
+	prevKey := ""
+	for rows.Next() {
+		var recordKey string
+		var version, deleted, bytes sql.NullInt64
+		var tuple sql.NullString
+		if err := rows.Scan(&recordKey, &version, &deleted, &bytes, &tuple); err != nil {
+			return result, err
+		}
+		if !key(recordKey) || (query.After != "" && recordKey <= query.After) || (hasPrev && recordKey <= prevKey) {
+			return result, fail("data_loss", "indexed live record keys are duplicate or out of order")
+		}
+		prevKey = recordKey
+		hasPrev = true
+		if !version.Valid || version.Int64 <= 0 || !deleted.Valid || deleted.Int64 != 0 || !bytes.Valid || bytes.Int64 < 0 || bytes.Int64 > int64(collection.MaxRecordBytes) {
+			return result, fail("data_loss", "indexed live record metadata is missing or invalid")
+		}
+		if !tuple.Valid || !validStoredTuple(tuple.String, len(headerIndex.Fields)) {
+			return result, fail("data_loss", "live record is missing its declared scalar tuple")
+		}
+		count++
+		if count > limit {
+			result.NextAfter = result.Records[len(result.Records)-1].Key
+			break
+		}
+		s.snapshotHeaderReads.Add(1)
+		s.snapshotHeaderBytes.Add(uint64(len(tuple.String)))
+		record := api.Record{
+			Key:     recordKey,
+			Version: strconv.FormatInt(version.Int64, 10),
+			Header:  &api.RecordHeader{Index: headerIndex.ID, Bytes: bytes.Int64, Tuple: json.RawMessage(tuple.String)},
+		}
+		if err := appendRecord(&result, record); err != nil {
+			return result, err
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return result, err
 	}
 	return result, nil
 }

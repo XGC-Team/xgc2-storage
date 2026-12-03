@@ -30,8 +30,9 @@ type Query struct {
 	After          string            `json:"after,omitempty"`
 	Limit          int               `json:"limit,omitempty"`
 	IncludeDeleted bool              `json:"include_deleted,omitempty"`
-	// HeaderIndex selects exact-key metadata plus one declared index tuple.
-	// Returned records carry Header instead of Data, including absent keys.
+	// HeaderIndex selects record metadata plus one declared scalar index tuple
+	// without materializing Data. Valid for either bounded exact Keys (including
+	// absent/deleted keys) or a live scalar-equality Index page (IncludeDeleted=false).
 	HeaderIndex string `json:"header_index,omitempty"`
 }
 type SnapshotRequest struct {

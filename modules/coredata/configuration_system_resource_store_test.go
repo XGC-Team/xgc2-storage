@@ -23,7 +23,7 @@ func TestSystemResourceOwnerReadAndVisibilityBoundary(t *testing.T) {
 	if err != nil || found.ID != q.ResourceID {
 		t.Fatalf("system key lost non-derived resource: %+v / %v", found, err)
 	}
-	f.exec(t, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte(`{"identity":{"active":true},"body":{"graph":"tampered"}}`), q.CommitID)
+	f.exec(t, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte(`{"identity":{"active":true},"body":{"graph":"tampered"}}`), q.CommitID)
 	if found, err := f.core.ReadSystemResource(f.ctx, f.domain, q.SystemKey); err != nil || found.ID != q.ResourceID {
 		t.Fatalf("unused body affected identity: %+v / %v", found, err)
 	}

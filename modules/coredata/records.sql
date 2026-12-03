@@ -4,6 +4,7 @@ CREATE TABLE runs(scope TEXT NOT NULL,id TEXT NOT NULL,target_id TEXT NOT NULL,r
 CREATE UNIQUE INDEX runs_idempotency ON runs(scope,idempotency_key) WHERE idempotency_key<>'';
 CREATE INDEX runs_created ON runs(scope,created_at,id);
 CREATE INDEX runs_target ON runs(scope,target_id,created_at,id);
+CREATE INDEX runs_target_open ON runs(scope,target_id,created_at,id) WHERE status IN ('queued','running','stopping');
 CREATE INDEX runs_root ON runs(scope,root_run_id,created_at,id);
 CREATE INDEX runs_session ON runs(scope,session_id,created_at,id) WHERE session_id<>'';
 CREATE INDEX runs_session_instance ON runs(scope,session_id,session_instance_id,created_at,id) WHERE session_id<>'';

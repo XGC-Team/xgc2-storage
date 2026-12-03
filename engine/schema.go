@@ -88,6 +88,11 @@ func (s *Store) create(ctx context.Context) error {
 	return tx.Commit()
 }
 
+type sqlQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 func hasTable(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, name string) (bool, error) {
@@ -99,24 +104,28 @@ func hasTable(ctx context.Context, q interface {
 // storedVersions reads current explicit component markers. An absent marker
 // is refused without probing historic layouts or invoking legacy decoders.
 func (s *Store) storedVersions(ctx context.Context) (map[string]int, error) {
+	return s.storedVersionsOn(ctx, s.writer)
+}
+
+func (s *Store) storedVersionsOn(ctx context.Context, q sqlQuerier) (map[string]int, error) {
 	versions := map[string]int{}
-	ok, err := hasTable(ctx, s.writer, "storage_meta")
+	ok, err := hasTable(ctx, q, "storage_meta")
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, fail("failed_precondition", "not a storage database; initialize it explicitly with create")
 	}
-	if ok, err = hasTable(ctx, s.writer, "schema_versions"); err != nil {
+	if ok, err = hasTable(ctx, q, "schema_versions"); err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, fail("failed_precondition", "current engine schema version markers are required")
 	}
-	if err = s.writer.QueryRowContext(ctx, "SELECT database_id FROM storage_meta WHERE id=1").Scan(&s.dbid); err != nil {
+	if err = q.QueryRowContext(ctx, "SELECT database_id FROM storage_meta WHERE id=1").Scan(&s.dbid); err != nil {
 		return nil, err
 	}
-	rows, err := s.writer.QueryContext(ctx, "SELECT module,version FROM schema_versions")
+	rows, err := q.QueryContext(ctx, "SELECT module,version FROM schema_versions")
 	if err != nil {
 		return nil, err
 	}
@@ -138,10 +147,8 @@ func (s *Store) storedVersions(ctx context.Context) (map[string]int, error) {
 	return versions, nil
 }
 
-// admitCurrentSchema requires every named module's current persisted marker.
-// Refusal precedes index synchronization and never installs or converts data.
-func (s *Store) admitCurrentSchema(ctx context.Context) error {
-	versions, err := s.storedVersions(ctx)
+func (s *Store) checkCurrentVersionsOn(ctx context.Context, q sqlQuerier) error {
+	versions, err := s.storedVersionsOn(ctx, q)
 	if err != nil {
 		return err
 	}
@@ -161,6 +168,57 @@ func (s *Store) admitCurrentSchema(ctx context.Context) error {
 		case stored < m.Version:
 			return fail("failed_precondition", fmt.Sprintf("database schema of module %s is version %d; this release requires current version %d", id, stored, m.Version))
 		}
+	}
+	return nil
+}
+
+// verifyCurrentSchema checks persisted schema versions and exact collection
+// index signatures without rebuilding lookups or modifying the database.
+func (s *Store) verifyCurrentSchema(ctx context.Context) error {
+	return s.verifyCurrentSchemaOn(ctx, s.writer)
+}
+
+func (s *Store) verifyCurrentSchemaOn(ctx context.Context, q sqlQuerier) error {
+	if err := s.checkCurrentVersionsOn(ctx, q); err != nil {
+		return err
+	}
+	declared := make(map[[2]string]string)
+	for _, n := range s.config.Manifest.Namespaces {
+		for _, c := range n.Collections {
+			declared[[2]string{n.ID, c.ID}] = indexSignature(c)
+		}
+	}
+	rows, err := q.QueryContext(ctx, "SELECT namespace,collection,signature FROM collection_indexes")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var namespace, collection, signature string
+		if err = rows.Scan(&namespace, &collection, &signature); err != nil {
+			return err
+		}
+		expected, ok := declared[[2]string{namespace, collection}]
+		if !ok || expected != signature {
+			return fail("failed_precondition", "offline verification requires exact current collection index signatures")
+		}
+		seen++
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if seen != len(declared) {
+		return fail("failed_precondition", "offline verification requires exact current collection index signatures")
+	}
+	return nil
+}
+
+// admitCurrentSchema requires every named module's current persisted marker.
+// Refusal precedes index synchronization and never installs or converts data.
+func (s *Store) admitCurrentSchema(ctx context.Context) error {
+	if err := s.checkCurrentVersionsOn(ctx, s.writer); err != nil {
+		return err
 	}
 	return s.syncIndexes(ctx)
 }

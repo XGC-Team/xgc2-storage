@@ -850,6 +850,26 @@ func pruneRuns(ctx context.Context, tx *sql.Tx, scope string, r model.RunRetenti
 	}
 	var freed int64
 	for _, v := range victims {
+		// Strictly validate canonical recovery JSON on both the victim and any
+		// local parent owner before deletion so case/duplicate drift fails
+		// closed with data_loss rather than slipping past SQLite JSON paths.
+		var parentID string
+		var recRaw, parentRecRaw []byte
+		if err := tx.QueryRowContext(ctx, `SELECT r.parent_run_id,r.resource_recovery_json,coalesce(o.resource_recovery_json,x'')
+ FROM runs r LEFT JOIN runs o ON o.scope=r.scope AND o.id=r.parent_run_id AND o.target_id=r.target_id
+ WHERE r.scope=? AND r.id=?`, scope, v.id).Scan(&parentID, &recRaw, &parentRecRaw); err != nil {
+			return model.RunPruneResult{}, err
+		}
+		if len(recRaw) > 0 {
+			if _, _, err := decodeRunRecovery(recRaw); err != nil {
+				return model.RunPruneResult{}, err
+			}
+		}
+		if parentID != "" && len(parentRecRaw) > 0 {
+			if _, _, err := decodeRunRecovery(parentRecRaw); err != nil {
+				return model.RunPruneResult{}, err
+			}
+		}
 		// A stale or corrupt derived flag must never authorize a deletion.
 		deleted, err := tx.ExecContext(ctx, "DELETE FROM runs AS r WHERE "+eligibleRuns+" AND id=? AND retention_eligible=1", scope, v.id)
 		if err != nil {

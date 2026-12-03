@@ -31,7 +31,7 @@ const MaxReferences = 16384
 // A scope may hold this many live rows and bytes of Core data. Deleted rows
 // free their share.
 const MaxScopeRows = 1000000
-const MaxScopeBytes = 512 << 20
+const MaxScopeBytes = 1024 << 20
 
 //go:embed schema.sql
 var SchemaSQL string
@@ -42,8 +42,8 @@ var SchemaSQL string
 var RecordsSQL string
 
 // SchemaVersion is the only Core data layout admitted by ordinary startup.
-// The explicit, offline 13-to-14 owner operation is separate from startup.
-const SchemaVersion = 14
+// Explicit offline owner cuts (13->14 and 14->15) are separate from startup.
+const SchemaVersion = 15
 
 // Module registers the Core data module with the storage engine.
 func Module() engine.Module {

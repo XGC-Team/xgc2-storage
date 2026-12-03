@@ -219,6 +219,20 @@ type RunRetentionEffect struct {
 	HasVictim           bool `json:"hasVictim"`
 }
 
+// RunRetentionReconcileResult reports the exact scope-level retention repair
+// counts from ReconcileRunRetention.
+type RunRetentionReconcileResult struct {
+	DryRun           bool   `json:"dryRun"`
+	Scope            string `json:"scope"`
+	EligibleBefore   int64  `json:"eligibleBefore"`
+	EligibleAfter    int64  `json:"eligibleAfter"`
+	PromotedLocalOK  int64  `json:"promotedLocalOk"`
+	DemotedLocalOK   int64  `json:"demotedLocalOk"`
+	PromotedEligible int64  `json:"promotedEligible"`
+	DemotedEligible  int64  `json:"demotedEligible"`
+	ChangedRows      int64  `json:"changedRows"`
+}
+
 type RunFinishResult struct {
 	Run       `json:"run"`
 	Retention RunRetentionEffect `json:"retention"`
@@ -424,8 +438,11 @@ type RecordingFilter struct {
 	RunID                string
 	Kind                 string
 	ArchiveClass         RecordingArchiveClass
-	DataFilesOnly        bool
-	Order                RecordingOrder
+	DataFilesOnly bool
+	// IncludeMetadata returns stored registration metadata_json in the list
+	// page's single read transaction instead of omitting it.
+	IncludeMetadata bool `json:"includeMetadata,omitempty"`
+	Order           RecordingOrder
 	// Limit defaults to 100 and is at most 1000.
 	Limit int
 	// Cursor is the Next value of the previous page; the page keeps its Order.

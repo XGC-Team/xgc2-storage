@@ -51,6 +51,16 @@ func (s *Store) write(ctx context.Context, d Durability, checked bool, fn func(c
 }
 
 func (s *Store) writeWithFaultProbe(ctx context.Context, d Durability, checked bool, fn func(context.Context, *sql.Tx) error, probe FaultProbe, input *WriteInput, receiptExpiry ...*int64) (err error) {
+	return s.writeWithPreparedFaultProbe(ctx, d, checked, nil, fn, probe, input, receiptExpiry...)
+}
+
+// writeWithPreparedFaultProbe runs an optional bounded preparation callback
+// after writer admission and disk watermark checks, and before opening SQLite's
+// BEGIN IMMEDIATE transaction. Because beforeBegin executes synchronously on
+// the calling goroutine before any transaction or background attempt starts,
+// borrowed caller inputs stay owned through input.Own and cancellation cannot
+// race with caller return.
+func (s *Store) writeWithPreparedFaultProbe(ctx context.Context, d Durability, checked bool, beforeBegin func(context.Context, *WriteInput) error, fn func(context.Context, *sql.Tx) error, probe FaultProbe, input *WriteInput, receiptExpiry ...*int64) (err error) {
 	defer func() {
 		if err != nil {
 			var disposition *WriteError
@@ -66,6 +76,14 @@ func (s *Store) writeWithFaultProbe(ctx context.Context, d Durability, checked b
 	defer func() { releaseWriterAfter(err, release) }()
 	if checked {
 		if err = s.diskCheck(); err != nil {
+			return err
+		}
+	}
+	if beforeBegin != nil {
+		if err = beforeBegin(ctx, input); err != nil {
+			return err
+		}
+		if err = ctx.Err(); err != nil {
 			return err
 		}
 	}

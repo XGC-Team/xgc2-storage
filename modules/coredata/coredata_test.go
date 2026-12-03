@@ -198,7 +198,8 @@ func seedTree(t *testing.T, db *sql.DB, ctx context.Context) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		execSQL(t, db, ctx, "INSERT INTO core_snapshots VALUES(?,?,?,?,?,7,'',?,?,?,?,?,?)", testScope, "robot", commit, id, branch, pin, []byte(payload), []byte(manifest), identity, summary, commitBody)
+		execSQL(t, db, ctx, "INSERT INTO core_snapshot_blobs(scope,content_digest,payload,manifest,ref_count) VALUES(?,?,?,?,1) ON CONFLICT(scope,content_digest) DO UPDATE SET ref_count=ref_count+1", testScope, pin, []byte(payload), []byte(manifest))
+		execSQL(t, db, ctx, "INSERT INTO core_snapshots(scope,domain,id,resource_id,branch_id,version,source_commit_id,content_digest,identity_json,catalog_summary_json,body) VALUES(?,?,?,?,?,7,'',?,?,?,?)", testScope, "robot", commit, id, branch, pin, identity, summary, commitBody)
 		for _, f := range refs {
 			execSQL(t, db, ctx, "INSERT INTO core_references(scope,domain,commit_id,slot,target_domain,target_resource_id,target_commit_id,body) VALUES(?,?,?,?,?,?,?,?)", testScope, "robot", commit, f.Slot, f.TargetDomain, f.TargetResourceID, f.TargetCommitID, []byte(f.Body))
 		}
@@ -217,7 +218,7 @@ func TestNamespaceSnapshotReturnsCurrentMainTreeAndVerifiesDigests(t *testing.T)
 		t.Fatalf("snapshot=%s error=%v", raw, err)
 	}
 	// A changed frozen payload no longer matches its immutable content digest.
-	execSQL(t, db, ctx, "UPDATE core_snapshots SET payload=? WHERE id='commit-0'", []byte(`{"typed_name":"Tampered"}`))
+	execSQL(t, db, ctx, "UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id='commit-0')", []byte(`{"typed_name":"Tampered"}`))
 	if _, err = run(t, db, ctx, namespaceSnapshotOperation, model.NamespaceRead{Domain: "robot", ID: "source"}); errorCode(err) != "failed_precondition" {
 		t.Fatalf("tampered content accepted: %v", err)
 	}

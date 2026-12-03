@@ -52,6 +52,19 @@ type Config struct {
 	CheckpointDelay time.Duration
 	// OnMaintenanceError receives failures of background maintenance.
 	OnMaintenanceError func(error)
+	// LegacyCollectionIndexes optionally lists exact historical index
+	// declarations permitted on source databases during an explicit offline
+	// schema upgrade. Ordinary Open and offline compaction reject non-empty
+	// legacy declarations.
+	LegacyCollectionIndexes []LegacyCollectionIndex
+}
+
+// LegacyCollectionIndex names one authorized historical index declaration for a
+// collection that is permitted during an explicit offline schema upgrade.
+type LegacyCollectionIndex struct {
+	Namespace  string
+	Collection string
+	Indexes    []api.Index
 }
 
 func (c *Config) defaults() error {
@@ -97,8 +110,11 @@ type Store struct {
 	physicalReaders map[*readerDriver]struct{}
 	dbid            string
 	engine          string
-	namespaces      map[string]api.Namespace
-	modules         map[string]Module
+	namespaces              map[string]api.Namespace
+	modules                 map[string]Module
+	readOnly                bool
+	pendingLegacyRebuilds   [][2]string
+	pendingLegacySignatures map[[2]string]string
 	// queue admits writers, gate runs one of them, reads admits readers.
 	queue, gate, reads chan struct{}
 	closed             atomic.Bool
@@ -151,25 +167,63 @@ func (d Durability) String() string {
 }
 
 func (s *Store) writerDSN(o *owner) string {
-	return (&url.URL{Scheme: "file", Path: o.path(), RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)&_pragma=temp_store(2)&_pragma=cache_size(-4096)&_pragma=wal_autocheckpoint(0)&_pragma=journal_size_limit(1048576)"}).String()
+	return s.writerDSNWithTempStore(o, 2)
+}
+
+func (s *Store) writerDSNWithTempStore(o *owner, tempStore int) string {
+	return (&url.URL{Scheme: "file", Path: o.path(), RawQuery: fmt.Sprintf("mode=rw&_txlock=immediate&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)&_pragma=temp_store(%d)&_pragma=cache_size(-4096)&_pragma=wal_autocheckpoint(0)&_pragma=journal_size_limit(1048576)", tempStore)}).String()
 }
 
 func (s *Store) readerDSN(o *owner) string {
 	return (&url.URL{Scheme: "file", Path: o.path(), RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(0)&_pragma=cache_size(-2048)&_pragma=temp_store(2)"}).String()
 }
 
-func Open(ctx context.Context, c Config) (s *Store, err error) {
-	return open(ctx, c, false)
+func (s *Store) immutableReaderDSN(o *owner) string {
+	return (&url.URL{Scheme: "file", Path: o.path(), RawQuery: "mode=ro&immutable=1&_pragma=query_only(1)&_pragma=busy_timeout(0)&_pragma=cache_size(-2048)&_pragma=temp_store(2)"}).String()
 }
 
-// offlineCore13 is used only by the explicit, exclusive 13→14 owner cut.
-// Ordinary Open continues to admit only the compiled current schema.
-func open(ctx context.Context, c Config, offlineCore13 bool) (s *Store, err error) {
+type openMode int
+
+const (
+	openNormal openMode = iota
+	openUpgradeCore13
+	openUpgradeCore14
+	openCompact
+	openOfflineVerified
+	openOfflineReadOnly
+)
+
+func Open(ctx context.Context, c Config) (s *Store, err error) {
+	return open(ctx, c, openNormal)
+}
+
+// OpenOfflineVerified acquires the exclusive owner lock and verifies that the
+// database matches the compiled schema and exact collection index signatures
+// without synchronizing indexes, truncating WAL, or starting background
+// maintenance. When readOnly is true, writes are refused and no writer
+// connection is opened.
+func OpenOfflineVerified(ctx context.Context, c Config, readOnly bool) (s *Store, err error) {
+	if c.Create {
+		return nil, fail("invalid_argument", "an existing database is required for verified offline open")
+	}
+	if readOnly {
+		return open(ctx, c, openOfflineReadOnly)
+	}
+	return open(ctx, c, openOfflineVerified)
+}
+
+// mode is non-normal only for explicit, exclusive offline owner operations
+// (13->14 upgrade, 14->15 upgrade, offline compaction, or offline verified
+// maintenance). Ordinary Open continues to admit only the compiled current schema.
+func open(ctx context.Context, c Config, mode openMode) (s *Store, err error) {
 	if err = c.defaults(); err != nil {
 		return nil, err
 	}
 	if err = ValidateManifest(c.Manifest); err != nil {
 		return nil, err
+	}
+	if len(c.LegacyCollectionIndexes) > 0 && mode != openUpgradeCore13 && mode != openUpgradeCore14 {
+		return nil, fail("invalid_argument", "legacy collection index declarations are only permitted during offline schema upgrades")
 	}
 	// Freeze deployment schemas; caller-owned slices cannot alter a running owner.
 	manifestRaw, err := json.Marshal(c.Manifest)
@@ -178,6 +232,15 @@ func open(ctx context.Context, c Config, offlineCore13 bool) (s *Store, err erro
 	}
 	if err = json.Unmarshal(manifestRaw, &c.Manifest); err != nil {
 		return nil, err
+	}
+	if len(c.LegacyCollectionIndexes) > 0 {
+		legacyRaw, err := json.Marshal(c.LegacyCollectionIndexes)
+		if err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(legacyRaw, &c.LegacyCollectionIndexes); err != nil {
+			return nil, err
+		}
 	}
 	modules := map[string]Module{}
 	for _, m := range c.Modules {
@@ -202,14 +265,55 @@ func open(ctx context.Context, c Config, offlineCore13 bool) (s *Store, err erro
 	if e != nil {
 		return nil, e
 	}
-	s = &Store{config: c, owner: o, namespaces: namespaces, modules: modules, queue: make(chan struct{}, c.WriterQueue), gate: make(chan struct{}, 1), reads: make(chan struct{}, c.Readers)}
+	s = &Store{
+		config:     c,
+		owner:      o,
+		namespaces: namespaces,
+		modules:    modules,
+		readOnly:   mode == openOfflineReadOnly,
+		queue:      make(chan struct{}, c.WriterQueue),
+		gate:       make(chan struct{}, 1),
+		reads:      make(chan struct{}, c.Readers),
+	}
 	opened := s
 	defer func() {
 		if err != nil {
 			opened.Close()
 		}
 	}()
-	s.wdb = sql.OpenDB(writerConnector{owner: s, base: sqliteWriterConnector{dsn: s.writerDSN(o)}})
+	if mode == openOfflineReadOnly {
+		dsn := s.readerDSN(o)
+		if s.walSize() == 0 && !s.shmExists() {
+			// Owner flock excludes concurrent writers; immutable=1 reads a
+			// checkpointed WAL-mode database without creating a -shm file.
+			dsn = s.immutableReaderDSN(o)
+		}
+		s.rdb = sql.OpenDB(readerConnector{owner: s, base: sqliteWriterConnector{dsn: dsn}})
+		s.rdb.SetMaxOpenConns(c.Readers)
+		s.rdb.SetMaxIdleConns(c.Readers)
+		if err = s.rdb.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&s.engine); err != nil {
+			return nil, err
+		}
+		if !versionAtLeast(s.engine, 3, 51, 3) {
+			return nil, fail("failed_precondition", "SQLite 3.51.3 or newer required (earlier versions can corrupt a WAL database on reset)")
+		}
+		var journal string
+		if err = s.rdb.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil {
+			return nil, err
+		}
+		if jl := strings.ToLower(journal); jl != "wal" && jl != "delete" {
+			return nil, fail("failed_precondition", "unsupported journal mode for read-only open")
+		}
+		if err = s.verifyCurrentSchemaOn(ctx, s.rdb); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	writerDSN := s.writerDSN(o)
+	if mode == openCompact {
+		writerDSN = s.writerDSNWithTempStore(o, 1)
+	}
+	s.wdb = sql.OpenDB(writerConnector{owner: s, base: sqliteWriterConnector{dsn: writerDSN}})
 	s.wdb.SetMaxOpenConns(1)
 	s.wdb.SetMaxIdleConns(1)
 	if s.writer, err = s.wdb.Conn(ctx); err != nil {
@@ -222,29 +326,54 @@ func open(ctx context.Context, c Config, offlineCore13 bool) (s *Store, err erro
 		return nil, fail("failed_precondition", "SQLite 3.51.3 or newer required (earlier versions can corrupt a WAL database on reset)")
 	}
 	var journal string
-	if err = s.writer.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
-		return nil, err
-	}
-	if journal != "wal" {
-		return nil, fail("failed_precondition", "WAL unavailable")
-	}
-	if offlineCore13 {
-		err = s.admitCoreData13ForUpgrade(ctx)
-	} else if c.Create {
-		err = s.create(ctx)
+	if mode == openNormal {
+		if err = s.writer.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+			return nil, err
+		}
+		if strings.ToLower(journal) != "wal" {
+			return nil, fail("failed_precondition", "WAL unavailable")
+		}
 	} else {
-		err = s.admitCurrentSchema(ctx)
+		if err = s.writer.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil {
+			return nil, err
+		}
+		if jl := strings.ToLower(journal); jl != "wal" && jl != "delete" {
+			return nil, fail("failed_precondition", "unsupported journal mode for offline operation")
+		}
+	}
+	switch mode {
+	case openUpgradeCore13:
+		err = s.admitCoreDataForUpgrade(ctx, 13, 14, false)
+	case openUpgradeCore14:
+		err = s.admitCoreDataForUpgrade(ctx, 14, 15, true)
+	case openCompact, openOfflineVerified:
+		err = s.verifyCurrentSchema(ctx)
+	default:
+		if c.Create {
+			err = s.create(ctx)
+		} else {
+			err = s.admitCurrentSchema(ctx)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	// Leave the current schema in the main file rather than the WAL.
-	var busy, logPages, checkpointed int
-	if err = s.writer.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
-		return nil, err
+	needsCheckpoint := false
+	if mode == openNormal {
+		// Leave the current schema in the main file rather than the WAL.
+		var busy, logPages, checkpointed int
+		if err = s.writer.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
+			return nil, err
+		}
+		needsCheckpoint = busy != 0 || logPages != checkpointed || s.walSize() >= s.config.MaxWALBytes
 	}
-	if offlineCore13 && (busy != 0 || logPages != checkpointed) {
-		return nil, fail("conflict", "offline checkpoint could not join all database users")
+	if mode == openOfflineVerified && strings.ToLower(journal) != "wal" {
+		if err = s.writer.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+			return nil, err
+		}
+		if strings.ToLower(journal) != "wal" {
+			return nil, fail("failed_precondition", "WAL unavailable")
+		}
 	}
 	if err = s.configureWriterCapacity(ctx); err != nil {
 		return nil, err
@@ -255,8 +384,11 @@ func open(ctx context.Context, c Config, offlineCore13 bool) (s *Store, err erro
 	if err = s.rdb.PingContext(ctx); err != nil {
 		return nil, err
 	}
-	if !offlineCore13 {
-		s.startMaintenance(ctx)
+	if mode == openNormal {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.startMaintenance(needsCheckpoint)
 	}
 	return s, nil
 }
@@ -402,6 +534,9 @@ func (s *Store) admit(ctx context.Context, write bool) (context.Context, func(),
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	if write && s.readOnly {
+		return nil, nil, fail("permission_denied", "store opened read-only")
+	}
 	if s.closing.Load() || !write && s.fenced.Load() || s.readerUnsettled.Load() != 0 || !s.lifecycle.TryRLock() {
 		return nil, nil, fail("unavailable", "store is closing or writer settlement is unavailable")
 	}
@@ -519,6 +654,11 @@ func (s *Store) walSize() int64 {
 		return 0
 	}
 	return st.Size
+}
+
+func (s *Store) shmExists() bool {
+	var st unix.Stat_t
+	return unix.Fstatat(s.owner.parent, s.owner.name+"-shm", &st, unix.AT_SYMLINK_NOFOLLOW) == nil
 }
 
 func (s *Store) diskCheck() error {

@@ -78,7 +78,7 @@ func TestCommitIdentityBatchUsesOneScopedIndexedReadAndFailsClosed(t *testing.T)
 			t.Fatal("scope escaped")
 		}
 	}
-	execSQL(t, db, ctx, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte("corrupt"), "first-v1")
+	execSQL(t, db, ctx, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte("corrupt"), "first-v1")
 	if got := read(testScope, ids); !got[0].Valid {
 		t.Fatal("visibility read unused payload")
 	}

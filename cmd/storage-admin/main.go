@@ -24,11 +24,11 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("storage-admin: check | stats | checkpoint | backup | upgrade-coredata-13-to-14")
+		return errors.New("storage-admin: check | stats | checkpoint | backup | compact | upgrade-coredata-13-to-14 | upgrade-coredata-14-to-15")
 	}
 	operation := os.Args[1]
 	switch operation {
-	case "check", "stats", "checkpoint", "backup", "upgrade-coredata-13-to-14":
+	case "check", "stats", "checkpoint", "backup", "compact", "upgrade-coredata-13-to-14", "upgrade-coredata-14-to-15":
 	default:
 		return errors.New("storage-admin: unknown operation")
 	}
@@ -48,7 +48,8 @@ func run() error {
 	if flags.NArg() != 0 {
 		return errors.New("storage-admin: unexpected positional arguments")
 	}
-	if (operation == "backup" || operation == "upgrade-coredata-13-to-14") && (!filepath.IsAbs(destination) || filepath.Clean(destination) != destination || filepath.Ext(destination) != ".db" || strings.ContainsAny(destination, "\x00?#")) {
+	needsBackup := operation == "backup" || operation == "compact" || operation == "upgrade-coredata-13-to-14" || operation == "upgrade-coredata-14-to-15"
+	if needsBackup && (!filepath.IsAbs(destination) || filepath.Clean(destination) != destination || filepath.Ext(destination) != ".db" || strings.ContainsAny(destination, "\x00?#")) {
 		return errors.New("storage-admin: canonical absolute backup .db destination required")
 	}
 	f, e := os.Open(manifest)
@@ -61,13 +62,26 @@ func run() error {
 		return e
 	}
 	timeout := 30 * time.Second
-	if operation == "upgrade-coredata-13-to-14" {
+	if operation == "compact" || operation == "upgrade-coredata-13-to-14" || operation == "upgrade-coredata-14-to-15" {
 		timeout = 5 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if operation == "upgrade-coredata-13-to-14" {
+	switch operation {
+	case "upgrade-coredata-13-to-14":
 		result, err := coredata.Upgrade13To14(ctx, engine.Config{Path: path, Manifest: m, Modules: registry.Compiled(), MaxDBBytes: maxDBBytes, CallBudget: timeout}, destination)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	case "upgrade-coredata-14-to-15":
+		result, err := coredata.Upgrade14To15(ctx, engine.Config{Path: path, Manifest: m, Modules: registry.Compiled(), MaxDBBytes: maxDBBytes, CallBudget: timeout}, destination)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	case "compact":
+		result, err := engine.CompactDatabase(ctx, engine.Config{Path: path, Manifest: m, Modules: registry.Compiled(), MaxDBBytes: maxDBBytes, CallBudget: timeout}, destination)
 		if err != nil {
 			return err
 		}

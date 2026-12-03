@@ -10,10 +10,15 @@ import (
 	"github.com/XGC-Team/xgc2-storage/api"
 )
 
+type preparedTuple struct {
+	tuple    string
+	nullable bool
+}
+
 type preparedMutations struct {
 	mutations []api.Mutation
-	documents []map[string]any
 	columns   []api.Collection
+	tuples    [][]preparedTuple
 }
 
 func prepareMutations(ctx context.Context, n api.Namespace, mutations []api.Mutation, maximumOperations, maximumBytes int) (prepared preparedMutations, err error) {
@@ -23,8 +28,8 @@ func prepareMutations(ctx context.Context, n api.Namespace, mutations []api.Muta
 	mutations = append([]api.Mutation(nil), mutations...)
 	seen := map[string]bool{}
 	requestBytes := 0
-	documents := make([]map[string]any, len(mutations))
 	columns := make([]api.Collection, len(mutations))
+	tuples := make([][]preparedTuple, len(mutations))
 	for i := range mutations {
 		if err = ctx.Err(); err != nil {
 			return prepared, err
@@ -61,16 +66,21 @@ func prepareMutations(ctx context.Context, n api.Namespace, mutations []api.Muta
 				return prepared, fail("resource_exhausted", "record exceeds declared byte limit")
 			}
 			m.Data = canonical
-			documents[i] = obj
-			for _, idx := range c.Indexes {
-				if _, _, e = indexTuple(obj, idx); e != nil {
-					return prepared, e
+			if len(c.Indexes) > 0 {
+				rowTuples := make([]preparedTuple, len(c.Indexes))
+				for j, idx := range c.Indexes {
+					tuple, nullable, e := indexTuple(obj, idx)
+					if e != nil {
+						return prepared, e
+					}
+					rowTuples[j] = preparedTuple{tuple: tuple, nullable: nullable}
 				}
+				tuples[i] = rowTuples
 			}
 		}
 	}
 
-	return preparedMutations{mutations: mutations, documents: documents, columns: columns}, nil
+	return preparedMutations{mutations: mutations, columns: columns, tuples: tuples}, nil
 }
 
 // applyMutations is the one record mutation algorithm used by Batch. Admission,
@@ -140,7 +150,7 @@ func (s *Store) applyMutations(ctx context.Context, tx *sql.Tx, id string, next 
 				return nil, err
 			}
 		}
-		for _, idx := range c.Indexes {
+		for j, idx := range c.Indexes {
 			var oldTuple string
 			if hadIndexes {
 				oldTuple, _, err = indexTuple(oldDocument, idx)
@@ -150,15 +160,12 @@ func (s *Store) applyMutations(ctx context.Context, tx *sql.Tx, id string, next 
 			}
 			change := lookupChange{index: idx.ID}
 			if !m.Delete {
-				var nullable bool
-				change.tuple, nullable, err = indexTuple(prepared.documents[i], idx)
-				if err != nil {
-					return nil, err
-				}
+				pt := prepared.tuples[i][j]
+				change.tuple = pt.tuple
 				if hadIndexes && oldTuple == change.tuple {
 					continue
 				}
-				if idx.Unique && !nullable {
+				if idx.Unique && !pt.nullable {
 					change.unique = change.tuple
 				}
 				insertions[i] = append(insertions[i], change)

@@ -141,7 +141,7 @@ func exactFinishedLocalChild(ctx context.Context, tx *sql.Tx, scope, parentID, n
 // the previously recorded physical owner join and all actual child resources.
 func completeLocalAncestors(ctx context.Context, tx *sql.Tx, scope, childID string, cut *retentionChanges, reportExisting bool) ([]model.Run, error) {
 	var recovered []model.Run
-	for depth := 0; depth < model.MaxRunDepth; depth++ {
+	for depth := 0; depth <= model.MaxRunDepth; depth++ {
 		var parentID, nodeID string
 		err := tx.QueryRowContext(ctx, "SELECT parent_run_id,call_node_id FROM runs WHERE scope=? AND id=?", scope, childID).Scan(&parentID, &nodeID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -215,14 +215,18 @@ func completeLocalAncestors(ctx context.Context, tx *sql.Tx, scope, childID stri
 			}
 			cut.touch(childID)
 		}
-		sealed := parent.Joined && reportExisting
+		newlySealed := false
 		if !parent.Joined {
 			var err error
-			sealed, err = sealRunResourceRecovery(ctx, tx, scope, parentID, parent.AgentBootID)
+			newlySealed, err = sealRunResourceRecovery(ctx, tx, scope, parentID, parent.AgentBootID)
 			if err != nil {
 				return nil, err
 			}
+			if newlySealed {
+				cut.touch(parentID)
+			}
 		}
+		sealed := newlySealed || (parent.Joined && reportExisting)
 		if sealed {
 			row, err := scanRun(tx.QueryRowContext(ctx, "SELECT "+runObservationColumns+" FROM runs WHERE scope=? AND id=?", scope, parentID), model.RunObservation)
 			if err != nil {

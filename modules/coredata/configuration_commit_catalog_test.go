@@ -67,7 +67,7 @@ func TestCommitCatalogPagesAndDoesNotReadFrozenBodies(t *testing.T) {
 	if err != nil || len(page.Items) != 2 || page.Items[0].Commit.Version != "4" || page.Items[1].Commit.Version != "3" || page.CurrentMain.Branch.CommitID != previous.Result.Head.Commit.ID {
 		t.Fatalf("unexpected history page: %+v / %v", page, err)
 	}
-	execSQL(t, db, ctx, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte(`corrupt`), page.Items[1].Commit.ID)
+	execSQL(t, db, ctx, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte(`corrupt`), page.Items[1].Commit.ID)
 	if page, err = read(2, 1); err != nil || len(page.Items) != 2 {
 		t.Fatalf("unused payload broke history: %+v %v", page, err)
 	}

@@ -31,7 +31,9 @@ type maintenance struct {
 
 	mu                sync.Mutex
 	checkpointTimer   *time.Timer
+	checkpointDue     time.Time
 	checkpointRunning bool
+	checkpointBackoff time.Duration
 	stopping          bool
 	expiryTimer       *time.Timer
 	expiryAt          int64 // Unix second the expiry timer is armed for; 0 when none
@@ -39,12 +41,21 @@ type maintenance struct {
 	faultExpiry       int64
 }
 
-func (s *Store) startMaintenance(ctx context.Context) {
+var errNoExpiredReceipts = errors.New("no expired receipts")
+
+func (s *Store) startMaintenance(needsCheckpoint bool) {
 	runCtx, stop := context.WithCancel(context.Background())
 	m := &maintenance{store: s, kick: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
 	s.maintenance = m
-	if at, ok := s.nextExpiry(ctx); ok {
+	if at, ok, err := s.nextExpiry(runCtx); err != nil {
+		if m.report(runCtx, err) {
+			m.armExpiry(time.Now().Add(maintenanceRetry).Unix())
+		}
+	} else if ok {
 		m.armExpiry(at)
+	}
+	if needsCheckpoint {
+		m.request(workCheckpoint)
 	}
 	go m.run(runCtx)
 }
@@ -64,6 +75,7 @@ func (s *Store) stopMaintenance() {
 			}
 		}
 		m.checkpointTimer = nil
+		m.checkpointDue = time.Time{}
 		m.work.Store(0)
 		m.mu.Unlock()
 		<-m.done
@@ -85,10 +97,17 @@ func (m *maintenance) run(ctx context.Context) {
 		}
 		m.mu.Unlock()
 		if work&workCheckpoint != 0 {
-			retry := m.report(ctx, m.checkpoint(ctx))
+			res, err := m.checkpoint(ctx)
+			retry := m.report(ctx, err)
+			pendingReclaim := err == nil && (res.Busy != 0 || res.LogPages > res.CheckpointedPages || m.store.walSize() >= m.store.config.MaxWALBytes)
 			m.mu.Lock()
 			if retry {
+				m.checkpointBackoff = 0
 				m.scheduleCheckpointLocked(maintenanceRetry)
+			} else if pendingReclaim {
+				m.scheduleCheckpointLocked(m.nextCheckpointBackoffLocked())
+			} else {
+				m.checkpointBackoff = 0
 			}
 			m.checkpointRunning = false
 			m.mu.Unlock()
@@ -134,30 +153,69 @@ func (m *maintenance) report(ctx context.Context, err error) bool {
 // fixed delay after the first commit that follows the previous one.
 func (m *maintenance) afterCommitLocked() {
 	if m.store.walSize() >= m.store.config.CheckpointBytes {
+		if m.checkpointTimer != nil {
+			m.checkpointTimer.Stop()
+			m.checkpointTimer = nil
+			m.checkpointDue = time.Time{}
+		}
 		m.requestLocked(workCheckpoint)
 		return
 	}
 	m.scheduleCheckpointLocked(m.store.config.CheckpointDelay)
 }
 
-// scheduleCheckpoint arms the one checkpoint timer unless it is armed already.
+// scheduleCheckpointLocked retains the earliest armed checkpoint deadline so
+// a shorter backoff or retry timer always replaces a longer delayed timer.
 func (m *maintenance) scheduleCheckpointLocked(delay time.Duration) {
 	if m.stopping {
 		return
 	}
-	if m.checkpointTimer == nil {
-		m.checkpointTimer = time.AfterFunc(delay, func() {
-			m.mu.Lock()
-			m.checkpointTimer = nil
-			m.requestLocked(workCheckpoint)
-			m.mu.Unlock()
-		})
+	if delay < 0 {
+		delay = 0
 	}
+	due := time.Now().Add(delay)
+	if m.checkpointTimer != nil && !due.Before(m.checkpointDue) {
+		return
+	}
+	if m.checkpointTimer != nil {
+		m.checkpointTimer.Stop()
+	}
+	m.checkpointDue = due
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		m.mu.Lock()
+		if m.checkpointTimer == timer {
+			m.checkpointTimer = nil
+			m.checkpointDue = time.Time{}
+			m.requestLocked(workCheckpoint)
+		}
+		m.mu.Unlock()
+	})
+	m.checkpointTimer = timer
 }
 
-func (m *maintenance) checkpoint(ctx context.Context) error {
-	_, err := m.store.Checkpoint(ctx)
-	return err
+func (m *maintenance) nextCheckpointBackoffLocked() time.Duration {
+	base := m.store.config.CheckpointDelay
+	if base <= 0 || base > 100*time.Millisecond {
+		base = 100 * time.Millisecond
+	}
+	if base > maintenanceRetry {
+		base = maintenanceRetry
+	}
+	if m.checkpointBackoff <= 0 {
+		m.checkpointBackoff = base
+		return m.checkpointBackoff
+	}
+	next := m.checkpointBackoff * 2
+	if next > maintenanceRetry {
+		next = maintenanceRetry
+	}
+	m.checkpointBackoff = next
+	return next
+}
+
+func (m *maintenance) checkpoint(ctx context.Context) (CheckpointResult, error) {
+	return m.store.Checkpoint(ctx)
 }
 
 // armExpiry schedules the next receipt pruning at the given expiry time. A
@@ -238,24 +296,33 @@ func (m *maintenance) expire(ctx context.Context) error {
 			break
 		}
 	}
-	if at, ok := m.store.nextExpiry(ctx); ok {
+	at, ok, err := m.store.nextExpiry(ctx)
+	if err != nil {
+		return err
+	}
+	if ok {
 		m.armExpiry(at)
 	}
 	return nil
 }
 
-// nextExpiry reports the earliest receipt expiry, if any receipt exists.
-func (s *Store) nextExpiry(ctx context.Context) (int64, bool) {
+// nextExpiry reports the earliest receipt expiry, distinguishing an empty table
+// from a transient SQL error so maintenance retries instead of stalling expiry.
+func (s *Store) nextExpiry(ctx context.Context) (int64, bool, error) {
 	var at sql.NullInt64
-	if err := s.rdb.QueryRowContext(ctx, "SELECT min(expires) FROM receipts").Scan(&at); err != nil || !at.Valid {
-		return 0, false
+	if err := s.rdb.QueryRowContext(ctx, "SELECT min(expires) FROM receipts").Scan(&at); err != nil {
+		return 0, false, err
 	}
-	return at.Int64, true
+	if !at.Valid {
+		return 0, false, nil
+	}
+	return at.Int64, true, nil
 }
 
 // PruneExpiredReceipts deletes at most limit receipts that expired before the
 // given time and releases their quota counters. It is relaxed: losing a prune
-// to a power failure only repeats it.
+// to a power failure only repeats it. Zero expired rows roll back cleanly
+// without issuing an empty commit.
 func (s *Store) PruneExpiredReceipts(ctx context.Context, before time.Time, limit int) (deleted int64, err error) {
 	defer func() { err = classify(err) }()
 	if limit < 1 || limit > 1000 || before.After(time.Now()) {
@@ -280,6 +347,9 @@ func (s *Store) PruneExpiredReceipts(ctx context.Context, before time.Time, limi
 		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
+		if applied == 0 {
+			return errNoExpiredReceipts
+		}
 		for scope, n := range perScope {
 			if _, err = tx.ExecContext(ctx, "UPDATE scopes SET receipts=max(receipts-?,0) WHERE scope=?", n, scope); err != nil {
 				return err
@@ -287,6 +357,9 @@ func (s *Store) PruneExpiredReceipts(ctx context.Context, before time.Time, limi
 		}
 		return nil
 	})
+	if errors.Is(err, errNoExpiredReceipts) && DefinitelyNotCommitted(err) {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}

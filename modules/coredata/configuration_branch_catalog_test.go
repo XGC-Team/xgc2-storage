@@ -44,7 +44,7 @@ func TestBranchCatalogSharesImmutableHeadsWithoutReadingPayload(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].Branch.ID != "review" {
 		t.Fatalf("branch page: %+v %v", page, err)
 	}
-	execSQL(t, db, ctx, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte("corrupt"), create.CommitID)
+	execSQL(t, db, ctx, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte("corrupt"), create.CommitID)
 	if _, err = read(q); err != nil {
 		t.Fatalf("branch list opened frozen body: %v", err)
 	}

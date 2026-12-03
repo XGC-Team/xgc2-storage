@@ -167,9 +167,34 @@ func TestOfflineUpgradeRealThirteenPreservesAcceptedFacts(t *testing.T) {
 		t.Fatal("upgrade changed accepted Config, Session, Run or pending relations")
 	}
 
+	// Ordinary v15 startup still refuses a v14 database until 14->15 completes.
+	if db, err := engine.Open(ctx, cfg); err == nil {
+		db.Close()
+		t.Fatal("ordinary v15 startup silently accepted schema 14")
+	} else {
+		assertPrecondition(t, err, "failed_precondition")
+	}
+	repeat := filepath.Join(backups, "repeat.db")
+	if _, err := coredata.Upgrade13To14(ctx, cfg, repeat); err == nil {
+		t.Fatal("repeat upgrade accepted a 14 database")
+	} else {
+		assertPrecondition(t, err, "failed_precondition")
+	}
+	if _, err := os.Stat(repeat); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("repeat created a backup: %v", err)
+	}
+	// Chaining 13->14->15 brings the real 13 fixture cleanly onto current v15.
+	receipt15, err := coredata.Upgrade14To15(ctx, cfg, filepath.Join(backups, "before15.db"))
+	if err != nil {
+		t.Fatalf("chained Upgrade14To15 failed: %v", err)
+	}
+	if receipt15.From != 14 || receipt15.To != 15 || receipt15.DatabaseID != receipt.DatabaseID {
+		t.Fatalf("unexpected 14->15 receipt: %+v", receipt15)
+	}
+
 	db, err := engine.Open(ctx, cfg)
 	if err != nil {
-		t.Fatalf("normal current-schema reopen: %v", err)
+		t.Fatalf("normal current-schema reopen after 13->14->15: %v", err)
 	}
 	scope := api.Scope{Namespace: "core", User: "operator", Workspace: "station"}
 	store, err := coredata.New(db, scope)
@@ -189,15 +214,6 @@ func TestOfflineUpgradeRealThirteenPreservesAcceptedFacts(t *testing.T) {
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
-	}
-	repeat := filepath.Join(backups, "repeat.db")
-	if _, err := coredata.Upgrade13To14(ctx, cfg, repeat); err == nil {
-		t.Fatal("repeat upgrade accepted a 14 database")
-	} else {
-		assertPrecondition(t, err, "failed_precondition")
-	}
-	if _, err := os.Stat(repeat); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("repeat created a backup: %v", err)
 	}
 }
 
@@ -345,6 +361,9 @@ func TestOfflineUpgradeCrashRollsBackTheSameThirteenDatabase(t *testing.T) {
 	if _, err := coredata.Upgrade13To14(t.Context(), cfg, filepath.Join(backups, "retry.db")); err != nil {
 		t.Fatalf("legitimate retry after rollback: %v", err)
 	}
+	if _, err := coredata.Upgrade14To15(t.Context(), cfg, filepath.Join(backups, "retry15.db")); err != nil {
+		t.Fatalf("chained 14->15 after retry: %v", err)
+	}
 	db, err := engine.Open(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("ordinary reopen after retry: %v", err)
@@ -390,6 +409,9 @@ func TestOfflineLegacyScopeWitnessPreservesRemoteOwnership(t *testing.T) {
 	}
 	if got := originalFacts(t, cfg.Path); !reflect.DeepEqual(got["run_remote_pending"], before["run_remote_pending"]) || !reflect.DeepEqual(got["sessions"], before["sessions"]) || !reflect.DeepEqual(got["core_resources"], before["core_resources"]) {
 		t.Fatal("scope witness changed accepted Session, configuration or remote relations")
+	}
+	if _, err := coredata.Upgrade14To15(t.Context(), cfg, filepath.Join(backups, "before15.db")); err != nil {
+		t.Fatalf("chained 14->15 after witness: %v", err)
 	}
 	db, err := engine.Open(t.Context(), cfg)
 	if err != nil {

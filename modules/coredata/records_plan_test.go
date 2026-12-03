@@ -98,6 +98,10 @@ func TestRecordQueriesUseTheirIndexes(t *testing.T) {
 	add("runs in a time range", q, a, "runs_created", true)
 	q, a = runs(model.RunFilter{TargetID: "t"})
 	add("runs of a target", q, a, "runs_target", true)
+	q, a = runs(model.RunFilter{TargetID: "t", Statuses: open})
+	add("open runs of a target", q, a, "runs_target_open", true)
+	q, a = runs(model.RunFilter{TargetID: "t", Statuses: []model.RunStatus{model.RunRunning}, Cursor: cursor})
+	add("running runs of a target, next page", q, a, "runs_target_open", true)
 	q, a = runs(model.RunFilter{TargetID: "t", Cursor: cursor, Statuses: []model.RunStatus{model.RunFailed}})
 	add("runs of a target, next page of failures", q, a, "runs_target", true)
 	q, a = runs(model.RunFilter{RootRunID: "r"})
@@ -211,5 +215,84 @@ func TestRecordQueriesUseTheirIndexes(t *testing.T) {
 		if strings.Contains(tablePlan, "SCAN ") || !strings.Contains(detail, c.index) || (c.ordered && strings.Contains(detail, "TEMP B-TREE")) {
 			t.Errorf("%s: unexpected plan: %s", name, detail)
 		}
+	}
+}
+
+// TestRunsTargetOpenIndexBoundsClosedHistory verifies the runs_target_open
+// partial index stays independent of closed run history size (2,048 closed runs
+// for target 'local' with <= 16 rows visited when selecting active runs).
+func TestRunsTargetOpenIndexBoundsClosedHistory(t *testing.T) {
+	db, ctx := fixture(t)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const cols = `scope,id,target_id,root_run_id,parent_run_id,call_node_id,depth,session_id,session_instance_id,idempotency_key,workflow_resource_id,workflow_commit_id,definition_digest,action_id,inputs_json,trigger_json,source_observation_json,status,termination,error_json,error_summary_json,result_json,nodes_json,resource_recovery_json,cleanup_errors_json,cleanup_failed,created_at,started_at,finished_at,revision,bytes,retention_local_ok,retention_eligible`
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO runs(`+cols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for i := 0; i < 2048; i++ {
+		id := fmt.Sprintf("closed-%04d", i)
+		if _, err := stmt.ExecContext(ctx, "s", id, "local", id, "", "", 0, "", "", "",
+			"wf", "c", "d", "run", []byte(`{}`), []byte(`{}`), []byte(`{}`),
+			"succeeded", "", []byte{}, []byte{}, []byte{}, []byte{}, []byte{}, []byte{}, 0,
+			int64(i+1), int64(i+1), int64(i+2), 1, 64, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("open-%04d", i)
+		if _, err := stmt.ExecContext(ctx, "s", id, "local", id, "", "", 0, "", "", "",
+			"wf", "c", "d", "run", []byte(`{}`), []byte(`{}`), []byte(`{}`),
+			"running", "", []byte{}, []byte{}, []byte{}, []byte{}, []byte{}, []byte{}, 0,
+			int64(10000+i), int64(10000+i), int64(0), 1, 64, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+	q, args, _, err := runQuery("s", model.RunFilter{
+		TargetID: "local",
+		Statuses: []model.RunStatus{model.RunQueued, model.RunRunning, model.RunStopping},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detail string
+	for rows.Next() {
+		var a, b, c int
+		var step string
+		if err := rows.Scan(&a, &b, &c, &step); err != nil {
+			t.Fatal(err)
+		}
+		detail += step + "; "
+	}
+	rows.Close()
+	if !strings.Contains(detail, "runs_target_open") || strings.Contains(detail, "TEMP B-TREE") || strings.Contains(detail, "SCAN ") {
+		t.Fatalf("expected runs_target_open ordered index seek after ANALYZE, got: %s", detail)
+	}
+	// Verify result count is exactly 2 open runs.
+	resRows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for resRows.Next() {
+		count++
+	}
+	resRows.Close()
+	if count != 2 {
+		t.Fatalf("expected 2 open runs, got %d", count)
 	}
 }

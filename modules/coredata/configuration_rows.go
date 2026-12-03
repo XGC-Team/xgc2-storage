@@ -64,17 +64,23 @@ func configurationCommitRow(ctx context.Context, tx *sql.Tx, scope, domain, reso
 	var row model.ConfigurationCommit
 	var body []byte
 	var branchResource sql.NullString
+	var blobPresent bool
 	// A snapshot's resource FK and branch FK are independent. Bind the owning
 	// branch to that same aggregate in this indexed point read. Forked branches
 	// may share a head; its original branch need not be the selected live branch.
-	err = tx.QueryRowContext(ctx, `SELECT s.id,s.resource_id,s.branch_id,s.version,s.source_commit_id,s.content_digest,s.payload,s.manifest,s.identity_json,s.catalog_summary_json,s.body,b.resource_id
- FROM core_snapshots s LEFT JOIN core_branches b ON b.scope=s.scope AND b.domain=s.domain AND b.id=s.branch_id
- WHERE s.scope=? AND s.domain=? AND s.id=? AND s.resource_id=?`, scope, domain, id, resource).Scan(&row.ID, &row.ResourceID, &row.BranchID, &row.Version, &row.SourceCommitID, &row.ContentDigest, &out.Payload, &out.Manifest, &out.Identity, &out.CatalogSummary, &body, &branchResource)
+	err = tx.QueryRowContext(ctx, `SELECT s.id,s.resource_id,s.branch_id,s.version,s.source_commit_id,s.content_digest,sb.payload,sb.manifest,sb.content_digest IS NOT NULL,s.identity_json,s.catalog_summary_json,s.body,b.resource_id
+ FROM core_snapshots s
+ LEFT JOIN core_branches b ON b.scope=s.scope AND b.domain=s.domain AND b.id=s.branch_id
+ LEFT JOIN core_snapshot_blobs sb ON sb.scope=s.scope AND sb.content_digest=s.content_digest
+ WHERE s.scope=? AND s.domain=? AND s.id=? AND s.resource_id=?`, scope, domain, id, resource).Scan(&row.ID, &row.ResourceID, &row.BranchID, &row.Version, &row.SourceCommitID, &row.ContentDigest, &out.Payload, &out.Manifest, &blobPresent, &out.Identity, &out.CatalogSummary, &body, &branchResource)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, failure("not_found", "owned immutable commit not found")
 	}
 	if err != nil {
 		return out, err
+	}
+	if !blobPresent {
+		return out, failure("data_loss", "snapshot content blob is missing")
 	}
 	if !branchResource.Valid || branchResource.String != row.ResourceID {
 		return out, failure("data_loss", "immutable snapshot branch belongs to another resource")

@@ -68,13 +68,15 @@ func readNamespaces(ctx context.Context, tx *sql.Tx, scope string, r model.Names
 
 func readResources(ctx context.Context, tx *sql.Tx, scope string, r model.NamespaceRead, bodies bool) (out []model.ResourceSnapshot, err error) {
 	columns := "r.id,r.namespace_id,r.name,r.name_key,r.revision,r.main_commit_id,b.id,b.revision,s.content_digest"
+	blobJoin := ""
 	if bodies {
-		columns += ",r.body,b.body,s.body,s.payload,s.manifest,s.identity_json,s.catalog_summary_json"
+		columns += ",r.body,b.body,s.body,sb.payload,sb.manifest,sb.content_digest IS NOT NULL,s.identity_json,s.catalog_summary_json"
+		blobJoin = "\n LEFT JOIN core_snapshot_blobs sb ON sb.scope=s.scope AND sb.content_digest=s.content_digest"
 	}
 	args := append(treeArgs(scope, r), scope, r.Domain)
 	rows, err := tx.QueryContext(ctx, treeSQL+"SELECT "+columns+` FROM tree JOIN core_resources r ON r.namespace_id=tree.id
  LEFT JOIN core_branches b ON b.scope=r.scope AND b.domain=r.domain AND b.resource_id=r.id AND b.name_key='main' AND b.head_commit_id=r.main_commit_id
- LEFT JOIN core_snapshots s ON s.scope=r.scope AND s.domain=r.domain AND s.id=r.main_commit_id AND s.resource_id=r.id AND s.branch_id=b.id
+ LEFT JOIN core_snapshots s ON s.scope=r.scope AND s.domain=r.domain AND s.id=r.main_commit_id AND s.resource_id=r.id AND s.branch_id=b.id`+blobJoin+`
  WHERE r.scope=? AND r.domain=? AND r.archived=0 ORDER BY r.id LIMIT 4097`, args...)
 	if err != nil {
 		return nil, err
@@ -86,15 +88,19 @@ func readResources(ctx context.Context, tx *sql.Tx, scope string, r model.Namesp
 		var body, branchBody, commitBody, payload, manifest, identity, summary []byte
 		var branch, content sql.NullString
 		var revision sql.NullInt64
+		var blobPresent bool
 		values := []any{&v.ID, &v.NamespaceID, &v.Name, &v.NameKey, &v.Revision, &v.CommitID, &branch, &revision, &content}
 		if bodies {
-			values = append(values, &body, &branchBody, &commitBody, &payload, &manifest, &identity, &summary)
+			values = append(values, &body, &branchBody, &commitBody, &payload, &manifest, &blobPresent, &identity, &summary)
 		}
 		if err = rows.Scan(values...); err != nil {
 			return nil, err
 		}
 		if !branch.Valid || !revision.Valid || !content.Valid {
 			return nil, failure("failed_precondition", "current main snapshot relation is incomplete")
+		}
+		if bodies && !blobPresent {
+			return nil, failure("data_loss", "snapshot content blob is missing")
 		}
 		v.BranchID, v.BranchRevision, v.ContentDigest = branch.String, strconv.FormatInt(revision.Int64, 10), content.String
 		v.Body, v.BranchBody, v.CommitBody, v.Payload, v.Manifest = body, branchBody, commitBody, payload, manifest

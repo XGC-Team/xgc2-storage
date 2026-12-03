@@ -65,7 +65,7 @@ func TestAgentSourceIndexPagesLifecycleAndIntegrity(t *testing.T) {
 
 	// An exact complete read verifies the same fact digest; payload and indexes
 	// are separate, so discovery remains cheap even if an unused body is bad.
-	execSQL(t, db, ctx, `UPDATE core_snapshots SET payload=? WHERE id=?`, []byte(`broken`), "robot-v1")
+	execSQL(t, db, ctx, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, []byte(`broken`), "robot-v1")
 	if len(readAgent("target", nil, 10).Items) != 3 {
 		t.Fatal("discovery read unrelated document bytes")
 	}
@@ -75,7 +75,7 @@ func TestAgentSourceIndexPagesLifecycleAndIntegrity(t *testing.T) {
 	configurationCode(t, err, "data_loss")
 	// Restore the exact bytes, then advance the Experiment's main. Its old
 	// facts remain immutable, but must not appear as current candidates.
-	execSQL(t, db, ctx, `UPDATE core_snapshots SET payload=? WHERE id=?`, robot.Snapshot.Payload, "robot-v1")
+	execSQL(t, db, ctx, `UPDATE core_snapshot_blobs SET payload=? WHERE content_digest=(SELECT content_digest FROM core_snapshots WHERE id=?)`, robot.Snapshot.Payload, "robot-v1")
 	commit := configurationCommitForTest(t, domain, created, "next", "b", true, nil, experiment.Snapshot.Manifest)
 	commit.Snapshot.Associations = []model.ConfigurationAgentAssociation{{Kind: model.AgentAssociationSlotHost, AgentID: "new-target", SlotID: "slot1"}}
 	configurationWrite(t, db, ctx, model.ResourceCommitOperation, commit)

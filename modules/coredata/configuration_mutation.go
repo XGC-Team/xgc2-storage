@@ -366,8 +366,14 @@ func configurationCommit(ctx context.Context, tx *sql.Tx, scope string, q model.
 	if err = configurationPlanBound(q.Snapshot, control, mainBytes); err != nil {
 		return out, err
 	}
+	manifest, pin, err := configurationPrepared(q.Snapshot, control)
+	if err != nil {
+		return out, err
+	}
 	// C1 is evaluated before noop/identity-only. A discarded rename is invalid.
-	if base.Head.Commit.RootDigest == q.Snapshot.RootDigest && !q.AppendUnchangedSnapshot {
+	// Require BOTH RootDigest AND full ConfigurationContentDigest equality so
+	// codec/projection/association/reference updates are never silently dropped.
+	if base.Head.Commit.RootDigest == q.Snapshot.RootDigest && pin == base.Head.Commit.ContentDigest && !q.AppendUnchangedSnapshot {
 		if q.NameKey != r.NameKey {
 			return out, failure("invalid_argument", "canonical rename requires a changed typed snapshot")
 		}
@@ -411,10 +417,6 @@ func configurationCommit(ctx context.Context, tx *sql.Tx, scope string, q model.
 		}
 		out = model.ConfigurationMutationResult{Found: true, Key: q.Mutation.Key, Domain: q.Domain.Key, Operation: model.ResourceCommitOperation, IntentDigest: q.Mutation.IntentDigest, PlanDigest: plan, Result: model.ConfigurationPublished{Disposition: disposition, Head: model.ConfigurationHead{Resource: r, Branch: b, Commit: base.Head.Commit}}}
 		err = configurationFinishReceipt(ctx, tx, scope, out, q.Snapshot, control, mainBytes)
-		return out, err
-	}
-	manifest, pin, err := configurationPrepared(q.Snapshot, control)
-	if err != nil {
 		return out, err
 	}
 	before, err := model.DecodeConfigurationManifest(base.Manifest)
@@ -553,7 +555,7 @@ func configurationInsertSnapshot(ctx context.Context, tx *sql.Tx, scope, domain 
 	if e != nil {
 		return e
 	}
-	size := len(cb) + len(s.Payload) + len(s.Manifest) + len(s.Identity) + len(s.CatalogSummary)
+	metaSize := len(cb) + len(s.Identity) + len(s.CatalogSummary)
 	bodies := make([]json.RawMessage, len(s.References))
 	for i, ref := range s.References {
 		b, e := encode(ref)
@@ -561,15 +563,63 @@ func configurationInsertSnapshot(ctx context.Context, tx *sql.Tx, scope, domain 
 			return e
 		}
 		bodies[i] = b
-		size += len(b)
+		metaSize += len(b)
 	}
 	for _, fact := range s.Associations {
-		size += len(fact.Kind) + len(fact.AgentID) + len(fact.SlotID) + len(fact.RobotResourceID)
+		metaSize += len(fact.Kind) + len(fact.AgentID) + len(fact.SlotID) + len(fact.RobotResourceID)
 	}
-	if e = reserve(ctx, tx, scope, int64(1+len(s.References)+len(s.Associations)), int64(size)); e != nil {
+	var blobPayloadLen, blobManifestLen int64
+	err := tx.QueryRowContext(ctx, "SELECT length(payload),length(manifest) FROM core_snapshot_blobs WHERE scope=? AND content_digest=?", scope, c.ContentDigest).Scan(&blobPayloadLen, &blobManifestLen)
+	blobExists := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	addRows := int64(1 + len(s.References) + len(s.Associations))
+	addBytes := int64(metaSize)
+	if blobExists {
+		if blobPayloadLen != int64(len(s.Payload)) || blobManifestLen != int64(len(s.Manifest)) ||
+			blobPayloadLen > model.MaxConfigurationPayloadBytes || blobManifestLen > model.MaxConfigurationManifestBytes {
+			return failure("data_loss", "stored snapshot content blob disagrees with content digest")
+		}
+		var storedPayload, storedManifest []byte
+		if err = tx.QueryRowContext(ctx, "SELECT payload,manifest FROM core_snapshot_blobs WHERE scope=? AND content_digest=?", scope, c.ContentDigest).Scan(&storedPayload, &storedManifest); err != nil {
+			return err
+		}
+		if !bytes.Equal(storedPayload, s.Payload) || !bytes.Equal(storedManifest, s.Manifest) {
+			return failure("data_loss", "stored snapshot content blob disagrees with content digest")
+		}
+	} else {
+		var orphanHeader bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM core_snapshots WHERE scope=? AND content_digest=?)", scope, c.ContentDigest).Scan(&orphanHeader); err != nil {
+			return err
+		}
+		if orphanHeader {
+			return failure("data_loss", "existing snapshot header is missing its content blob")
+		}
+		addRows++
+		addBytes += int64(len(s.Payload) + len(s.Manifest))
+	}
+	if e = reserve(ctx, tx, scope, addRows, addBytes); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "INSERT INTO core_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", scope, domain, c.ID, c.ResourceID, c.BranchID, c.Version, c.SourceCommitID, c.ContentDigest, s.Payload, s.Manifest, s.Identity, s.CatalogSummary, []byte(cb)); e != nil {
+	if blobExists {
+		res, e := tx.ExecContext(ctx, "UPDATE core_snapshot_blobs SET ref_count=ref_count+1 WHERE scope=? AND content_digest=?", scope, c.ContentDigest)
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if n != 1 {
+			return failure("data_loss", "snapshot content blob disappeared during reference increment")
+		}
+	} else {
+		if _, e = tx.ExecContext(ctx, "INSERT INTO core_snapshot_blobs(scope,content_digest,payload,manifest,ref_count) VALUES(?,?,?,?,1)", scope, c.ContentDigest, s.Payload, s.Manifest); e != nil {
+			return e
+		}
+	}
+	if _, e = tx.ExecContext(ctx, "INSERT INTO core_snapshots(scope,domain,id,resource_id,branch_id,version,source_commit_id,content_digest,identity_json,catalog_summary_json,body) VALUES(?,?,?,?,?,?,?,?,?,?,?)", scope, domain, c.ID, c.ResourceID, c.BranchID, c.Version, c.SourceCommitID, c.ContentDigest, s.Identity, s.CatalogSummary, []byte(cb)); e != nil {
 		return e
 	}
 	stmt, e := tx.PrepareContext(ctx, "INSERT INTO core_references(scope,domain,commit_id,slot,target_domain,target_resource_id,target_commit_id,body,current_main_live) VALUES(?,?,?,?,?,?,?,?,?)")

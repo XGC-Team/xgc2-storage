@@ -432,6 +432,14 @@ func recordingAscending(value model.RecordingOrder) (bool, error) {
 }
 
 func recordingQuery(scope string, f model.RecordingFilter) (query string, args []any, limit int, err error) {
+	columns := recordingSummaryColumns
+	if f.IncludeMetadata {
+		columns = recordingColumns
+	}
+	return recordingQueryWithColumns(scope, f, columns)
+}
+
+func recordingQueryWithColumns(scope string, f model.RecordingFilter, columns string) (query string, args []any, limit int, err error) {
 	if limit, err = pageLimit(f.Limit); err != nil {
 		return "", nil, 0, err
 	}
@@ -511,10 +519,13 @@ func recordingQuery(scope string, f model.RecordingFilter) (query string, args [
 		}
 		where, args = append(where, "(sort_at,id)"+compare+"(?,?)"), append(args, at, id)
 	}
-	return "SELECT " + recordingSummaryColumns + " FROM recordings WHERE " + strings.Join(where, " AND ") + " ORDER BY " + order + " LIMIT ?", append(args, limit+1), limit, nil
+	return "SELECT " + columns + " FROM recordings WHERE " + strings.Join(where, " AND ") + " ORDER BY " + order + " LIMIT ?", append(args, limit+1), limit, nil
 }
 
 func listRecordings(ctx context.Context, tx *sql.Tx, scope string, f model.RecordingFilter) (model.RecordingPage, error) {
+	if f.IncludeMetadata {
+		return listRecordingsWithMetadata(ctx, tx, scope, f)
+	}
 	query, args, limit, err := recordingQuery(scope, f)
 	if err != nil {
 		return model.RecordingPage{}, err
@@ -538,6 +549,62 @@ func listRecordings(ctx context.Context, tx *sql.Tx, scope string, f model.Recor
 		page.Recordings = append(page.Recordings, v)
 	}
 	return page, rows.Err()
+}
+
+// listRecordingsWithMetadata selects keys and byte sizes first so lookahead and
+// overflowing rows never load metadata_json, capping cumulative page bytes at
+// model.MaxResponseBytes and returning a continuation cursor at the last row.
+func listRecordingsWithMetadata(ctx context.Context, tx *sql.Tx, scope string, f model.RecordingFilter) (model.RecordingPage, error) {
+	const keySizeColumns = "id,sort_at,length(summary_json)+length(metadata_json)+length(path)+length(id)+256"
+	query, args, limit, err := recordingQueryWithColumns(scope, f, keySizeColumns)
+	if err != nil {
+		return model.RecordingPage{}, err
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return model.RecordingPage{}, err
+	}
+	var ids []string
+	var lastSortAt int64
+	var usedBytes int64
+	hasMore := false
+	for rows.Next() {
+		var id string
+		var sortAt, rowBytes int64
+		if err := rows.Scan(&id, &sortAt, &rowBytes); err != nil {
+			rows.Close()
+			return model.RecordingPage{}, err
+		}
+		if len(ids) == limit || (len(ids) > 0 && usedBytes+rowBytes > model.MaxResponseBytes) {
+			hasMore = true
+			break
+		}
+		ids = append(ids, id)
+		lastSortAt = sortAt
+		usedBytes += rowBytes
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return model.RecordingPage{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return model.RecordingPage{}, err
+	}
+	var page model.RecordingPage
+	if len(ids) > 0 {
+		page.Recordings = make([]model.Recording, 0, len(ids))
+		for _, id := range ids {
+			rec, err := getRecording(ctx, tx, scope, id)
+			if err != nil {
+				return model.RecordingPage{}, err
+			}
+			page.Recordings = append(page.Recordings, rec)
+		}
+		if hasMore {
+			page.Next = encodeCursor(lastSortAt, ids[len(ids)-1])
+		}
+	}
+	return page, nil
 }
 
 // AddRecording durably adds a recording to the index. Registering the same

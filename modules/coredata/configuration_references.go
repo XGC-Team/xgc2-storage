@@ -60,18 +60,24 @@ func configurationValidateReferences(ctx context.Context, tx *sql.Tx, scope, dom
 				id = ref.TargetCommitID
 			}
 			var body, manifest []byte
+			var blobPresent bool
 			var row model.ConfigurationCommit
 			var branchResource sql.NullString
 			// A live fork may share another branch's immutable head. Bind the
 			// snapshot's original branch to the resource, not to the live selector.
-			e = tx.QueryRowContext(ctx, `SELECT s.body,s.manifest,s.branch_id,s.version,s.source_commit_id,s.content_digest,b.resource_id
- FROM core_snapshots s LEFT JOIN core_branches b ON b.scope=s.scope AND b.domain=s.domain AND b.id=s.branch_id
- WHERE s.scope=? AND s.domain=? AND s.resource_id=? AND s.id=?`, scope, ref.TargetDomain, tr.ID, id).Scan(&body, &manifest, &row.BranchID, &row.Version, &row.SourceCommitID, &row.ContentDigest, &branchResource)
+			e = tx.QueryRowContext(ctx, `SELECT s.body,sb.manifest,sb.content_digest IS NOT NULL,s.branch_id,s.version,s.source_commit_id,s.content_digest,b.resource_id
+ FROM core_snapshots s
+ LEFT JOIN core_branches b ON b.scope=s.scope AND b.domain=s.domain AND b.id=s.branch_id
+ LEFT JOIN core_snapshot_blobs sb ON sb.scope=s.scope AND sb.content_digest=s.content_digest
+ WHERE s.scope=? AND s.domain=? AND s.resource_id=? AND s.id=?`, scope, ref.TargetDomain, tr.ID, id).Scan(&body, &manifest, &blobPresent, &row.BranchID, &row.Version, &row.SourceCommitID, &row.ContentDigest, &branchResource)
 			if errors.Is(e, sql.ErrNoRows) {
 				return failure("not_found", "exact owned reference target not found")
 			}
 			if e != nil {
 				return e
+			}
+			if !blobPresent {
+				return failure("data_loss", "reference snapshot content blob is missing")
 			}
 			bytes += len(body) + len(manifest)
 			if bytes > model.MaxConfigurationDecodedBytes {

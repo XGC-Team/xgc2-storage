@@ -88,20 +88,23 @@ func configurationCounts(t *testing.T, db *sql.DB, ctx context.Context) string {
 	if e := db.QueryRowContext(ctx, "SELECT rows,bytes FROM core_data_usage WHERE scope=?", testScope).Scan(&rows, &bytes); e != nil && !errors.Is(e, sql.ErrNoRows) {
 		t.Fatal(e)
 	}
-	return fmt.Sprint(count(t, db, ctx, "core_resources"), count(t, db, ctx, "core_branches"), count(t, db, ctx, "core_snapshots"), count(t, db, ctx, "core_references"), count(t, db, ctx, "core_configuration_agent_index"), count(t, db, ctx, "core_configuration_catalog_cuts"), count(t, db, ctx, "core_changes"), count(t, db, ctx, "core_configuration_receipts"), rows, bytes)
+	return fmt.Sprint(count(t, db, ctx, "core_resources"), count(t, db, ctx, "core_branches"), count(t, db, ctx, "core_snapshot_blobs"), count(t, db, ctx, "core_snapshots"), count(t, db, ctx, "core_references"), count(t, db, ctx, "core_configuration_agent_index"), count(t, db, ctx, "core_configuration_catalog_cuts"), count(t, db, ctx, "core_changes"), count(t, db, ctx, "core_configuration_receipts"), rows, bytes)
 }
 func configurationQuotaBytes(t *testing.T, db *sql.DB, ctx context.Context) (charged, live int64) {
 	t.Helper()
 	if err := db.QueryRowContext(ctx, "SELECT bytes FROM core_data_usage WHERE scope=?", testScope).Scan(&charged); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"core_namespaces", "core_resources", "core_branches", "core_snapshots", "core_references", "core_configuration_agent_index", "core_configuration_catalog_cuts", "core_changes", "core_configuration_receipts", "core_catalog_receipts"} {
+	for _, table := range []string{"core_namespaces", "core_resources", "core_branches", "core_snapshot_blobs", "core_snapshots", "core_references", "core_configuration_agent_index", "core_configuration_catalog_cuts", "core_changes", "core_configuration_receipts", "core_catalog_receipts"} {
 		expression := "length(body)"
+		if table == "core_snapshot_blobs" {
+			expression = "length(payload)+length(manifest)"
+		}
 		if table == "core_snapshots" {
-			expression += "+length(payload)+length(manifest)+length(identity_json)+length(catalog_summary_json)"
+			expression += "+length(identity_json)+length(catalog_summary_json)"
 		}
 		if table == "core_configuration_agent_index" {
-			expression = "length(kind)+length(agent_id)+length(slot_id)+length(related_robot_resource_id)"
+			expression = "length(CAST(kind AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(slot_id AS BLOB))+length(CAST(related_robot_resource_id AS BLOB))"
 		}
 		if table == "core_configuration_catalog_cuts" {
 			expression = "length(CAST(scope AS BLOB))+length(CAST(domain AS BLOB))+length(CAST(selector AS BLOB))+length(CAST(namespace_id AS BLOB))+64"
@@ -626,7 +629,8 @@ func TestConfigurationSnapshotBranchAggregateAndExactContentGuard(t *testing.T) 
 	otherCommit.BranchID = first.Result.Head.Branch.ID
 	otherCommit.Version = "2"
 	body, _ = json.Marshal(otherCommit)
-	execSQL(t, db, ctx, "INSERT INTO core_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", testScope, g.Key, otherCommit.ID, otherCommit.ResourceID, otherCommit.BranchID, otherCommit.Version, "", otherCommit.ContentDigest, other.Snapshot.Payload, other.Snapshot.Manifest, other.Snapshot.Identity, other.Snapshot.CatalogSummary, body)
+	execSQL(t, db, ctx, "UPDATE core_snapshot_blobs SET ref_count=ref_count+1 WHERE scope=? AND content_digest=?", testScope, otherCommit.ContentDigest)
+	execSQL(t, db, ctx, "INSERT INTO core_snapshots(scope,domain,id,resource_id,branch_id,version,source_commit_id,content_digest,identity_json,catalog_summary_json,body) VALUES(?,?,?,?,?,?,?,?,?,?,?)", testScope, g.Key, otherCommit.ID, otherCommit.ResourceID, otherCommit.BranchID, otherCommit.Version, "", otherCommit.ContentDigest, other.Snapshot.Identity, other.Snapshot.CatalogSummary, body)
 	_, e = run(t, db, ctx, resourceSnapshotOperation, model.ConfigurationResourceRead{Domain: g, ResourceID: q.ResourceID, CommitID: otherCommit.ID})
 	configurationCode(t, e, "data_loss")
 }

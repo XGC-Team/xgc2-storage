@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/XGC-Team/xgc2-storage/engine"
 	"github.com/XGC-Team/xgc2-storage/modules/coredata/model"
 )
 
@@ -299,6 +300,192 @@ func retentionEffect(ctx context.Context, tx *sql.Tx, scope string, c *retention
 			return model.RunRetentionEffect{}, err
 		}
 		out.HasVictim = err == nil && oldest < nanos(p.OlderThan)
+	}
+	return out, nil
+}
+
+const reconcileRunRetentionPreview = `WITH local AS MATERIALIZED (
+ SELECT r.scope,r.id,r.root_run_id,r.target_id,r.session_id,
+        r.retention_local_ok AS old_l,r.retention_eligible AS old_e,
+        CASE WHEN r.finished_at>0 THEN (` + retentionLocal + `) ELSE 0 END AS l
+ FROM runs AS r
+ WHERE r.scope=?1
+), wanted AS MATERIALIZED (
+ SELECT r.id,r.old_l,r.old_e,r.l,
+        CASE WHEN r.l=1 AND (` + retentionRootClear + `) AND (` + retentionSessionClear + `) THEN 1 ELSE 0 END AS e
+ FROM local AS r
+)
+SELECT
+ coalesce(SUM(CASE WHEN old_l=0 AND l=1 THEN 1 ELSE 0 END),0),
+ coalesce(SUM(CASE WHEN old_l=1 AND l=0 THEN 1 ELSE 0 END),0),
+ coalesce(SUM(CASE WHEN old_e=0 AND e=1 THEN 1 ELSE 0 END),0),
+ coalesce(SUM(CASE WHEN old_e=1 AND e=0 THEN 1 ELSE 0 END),0),
+ coalesce(SUM(CASE WHEN old_l<>l OR old_e<>e THEN 1 ELSE 0 END),0),
+ coalesce(SUM(e),0)
+FROM wanted`
+
+const reconcileRunRetentionApply = `WITH local AS MATERIALIZED (
+ SELECT r.scope,r.id,r.root_run_id,r.target_id,r.session_id,
+        CASE WHEN r.finished_at>0 THEN (` + retentionLocal + `) ELSE 0 END AS l
+ FROM runs AS r
+ WHERE r.scope=?1
+), wanted AS MATERIALIZED (
+ SELECT r.id,r.l,
+        CASE WHEN r.l=1 AND (` + retentionRootClear + `) AND (` + retentionSessionClear + `) THEN 1 ELSE 0 END AS e
+ FROM local AS r
+)
+UPDATE runs AS x
+SET (retention_local_ok,retention_eligible)=(w.l,w.e)
+FROM wanted AS w
+WHERE x.scope=?1 AND x.id=w.id
+  AND (x.retention_local_ok<>w.l OR x.retention_eligible<>w.e)`
+
+func validateScopeRunRetentionInputs(ctx context.Context, tx *sql.Tx, scope string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.pending_remote_count,r.pending_remote_bytes,coalesce(p.cnt,0),r.resource_recovery_json
+ FROM runs r
+ LEFT JOIN (SELECT owner_run_id,COUNT(*) AS cnt FROM run_remote_pending WHERE scope=?1 GROUP BY owner_run_id) p
+   ON p.owner_run_id=r.id
+ WHERE r.scope=?1
+   AND (length(r.resource_recovery_json)>0 OR r.pending_remote_count<>0 OR coalesce(p.cnt,0)<>0)
+ ORDER BY r.id`, scope)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var pendingCount, actualPending int
+		var pendingBytes int64
+		var raw []byte
+		if err := rows.Scan(&id, &pendingCount, &pendingBytes, &actualPending, &raw); err != nil {
+			return err
+		}
+		if pendingCount < 0 || pendingCount > model.MaxRemoteRunLinks ||
+			pendingBytes < 0 || pendingBytes > model.MaxRemoteRunLinksBytes ||
+			(pendingCount == 0) != (pendingBytes == 0) || pendingCount != actualPending {
+			return failure("data_loss", "invalid remote ownership accounting")
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		state, found, err := decodeRunRecovery(raw)
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue
+		}
+		for _, item := range state.RemoteProviders {
+			if item.Link.OwnerRunID != id {
+				return failure("data_loss", "selected provider belongs to a different Run")
+			}
+		}
+		for _, resource := range state.Resources {
+			if resource.Join != nil && resource.Join.RunID != id {
+				return failure("data_loss", "resource join belongs to a different Run")
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func reconcileRunRetentionTx(ctx context.Context, tx *sql.Tx, scope string, dryRun bool) (model.RunRetentionReconcileResult, error) {
+	if err := validateScopeRunRetentionInputs(ctx, tx, scope); err != nil {
+		return model.RunRetentionReconcileResult{}, err
+	}
+	var usageRows, usageEligible int64
+	usageFound := true
+	err := tx.QueryRowContext(ctx, `SELECT rows,retention_eligible_count FROM core_data_usage WHERE scope=?`, scope).Scan(&usageRows, &usageEligible)
+	if errors.Is(err, sql.ErrNoRows) {
+		usageFound = false
+		var runCount int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE scope=?`, scope).Scan(&runCount); err != nil {
+			return model.RunRetentionReconcileResult{}, err
+		}
+		if runCount > 0 {
+			return model.RunRetentionReconcileResult{}, failure("data_loss", "retention usage row is missing for populated scope")
+		}
+	} else if err != nil {
+		return model.RunRetentionReconcileResult{}, err
+	}
+	out := model.RunRetentionReconcileResult{
+		DryRun:         dryRun,
+		Scope:          scope,
+		EligibleBefore: usageEligible,
+	}
+	var plannedEligible int64
+	if err := tx.QueryRowContext(ctx, reconcileRunRetentionPreview, scope).Scan(
+		&out.PromotedLocalOK,
+		&out.DemotedLocalOK,
+		&out.PromotedEligible,
+		&out.DemotedEligible,
+		&out.ChangedRows,
+		&plannedEligible,
+	); err != nil {
+		return model.RunRetentionReconcileResult{}, err
+	}
+	if usageFound && (plannedEligible < 0 || plannedEligible > usageRows) {
+		return model.RunRetentionReconcileResult{}, failure("data_loss", "reconciled retention eligible count exceeds scope rows")
+	}
+	out.EligibleAfter = plannedEligible
+	if dryRun {
+		return out, nil
+	}
+	if out.ChangedRows > 0 {
+		res, err := tx.ExecContext(ctx, reconcileRunRetentionApply, scope)
+		if err != nil {
+			return model.RunRetentionReconcileResult{}, err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return model.RunRetentionReconcileResult{}, err
+		}
+		if changed != out.ChangedRows {
+			return model.RunRetentionReconcileResult{}, failure("data_loss", "reconciled run count disagreed with plan")
+		}
+	}
+	var actualEligible int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE scope=? AND retention_eligible=1`, scope).Scan(&actualEligible); err != nil {
+		return model.RunRetentionReconcileResult{}, err
+	}
+	if actualEligible != plannedEligible {
+		return model.RunRetentionReconcileResult{}, failure("data_loss", "reconciled retention eligible total disagreed with plan")
+	}
+	if usageFound && usageEligible != actualEligible {
+		res, err := tx.ExecContext(ctx, `UPDATE core_data_usage SET retention_eligible_count=? WHERE scope=? AND ? BETWEEN 0 AND rows`, actualEligible, scope, actualEligible)
+		if err != nil {
+			return model.RunRetentionReconcileResult{}, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return model.RunRetentionReconcileResult{}, err
+		}
+		if n != 1 {
+			return model.RunRetentionReconcileResult{}, failure("data_loss", "retention eligibility accounting disagrees")
+		}
+	}
+	return out, nil
+}
+
+// ReconcileRunRetention validates typed Run recovery facts in the store's scope
+// and recomputes runs.(retention_local_ok, retention_eligible) plus
+// core_data_usage.retention_eligible_count using a single CHECK-safe paired
+// assignment UPDATE. It is an explicit offline/admin maintenance operation and
+// is never run implicitly during Open or PruneRuns.
+func (s *Store) ReconcileRunRetention(ctx context.Context, dryRun bool) (model.RunRetentionReconcileResult, error) {
+	if dryRun {
+		return read(ctx, s, func(ctx context.Context, tx *sql.Tx, scope string) (model.RunRetentionReconcileResult, error) {
+			return reconcileRunRetentionTx(ctx, tx, scope, true)
+		})
+	}
+	var out model.RunRetentionReconcileResult
+	err := s.db.Write(ctx, engine.Durable, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		out, err = reconcileRunRetentionTx(ctx, tx, s.scope, false)
+		return err
+	})
+	if err != nil {
+		return model.RunRetentionReconcileResult{}, err
 	}
 	return out, nil
 }

@@ -44,15 +44,15 @@ func (s *Store) Batch(ctx context.Context, r api.BatchRequest) (response api.Rec
 			return e
 		}
 		r.Mutations = prepared.mutations
-		if r.RequestID == "" {
-			return nil
-		}
 		raw, e := json.Marshal(r)
 		if e != nil {
 			return e
 		}
 		if len(raw) > api.MaxRequestBytes {
 			return fail("resource_exhausted", "batch byte limit exceeded")
+		}
+		if r.RequestID == "" {
+			return nil
 		}
 		sum := sha256.Sum256(raw)
 		digest = hex.EncodeToString(sum[:])
@@ -73,14 +73,14 @@ func (s *Store) Batch(ctx context.Context, r api.BatchRequest) (response api.Rec
 		class = Relaxed
 	}
 	var expires int64
-	apply := func(ctx context.Context, tx *sql.Tx, input *WriteInput) error {
+	beforeBegin := func(ctx context.Context, input *WriteInput) error {
 		var prepErr error
 		if e := input.Own(ctx, func() { prepErr = prepare(ctx) }); e != nil {
 			return e
 		}
-		if prepErr != nil {
-			return prepErr
-		}
+		return prepErr
+	}
+	apply := func(ctx context.Context, tx *sql.Tx) error {
 		var rev, receipts int64
 		err := tx.QueryRowContext(ctx, "SELECT revision,receipts FROM scopes WHERE scope=?", id).Scan(&rev, &receipts)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -150,7 +150,7 @@ func (s *Store) Batch(ctx context.Context, r api.BatchRequest) (response api.Rec
 		return err
 	}
 	input := &WriteInput{}
-	err = s.writeWithFaultProbe(ctx, class, true, func(ctx context.Context, tx *sql.Tx) error { return apply(ctx, tx, input) }, nil, input, &expires)
+	err = s.writeWithPreparedFaultProbe(ctx, class, true, beforeBegin, apply, nil, input, &expires)
 	if errors.Is(err, errReplayed) && DefinitelyNotCommitted(err) {
 		return out, nil
 	}
