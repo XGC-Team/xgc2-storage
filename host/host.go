@@ -122,6 +122,15 @@ func (h *Host) DatabaseID() string { return h.databaseID }
 // Stats reports counters and sizes for diagnostics and benchmarks.
 func (h *Host) Stats() (engine.Stats, error) { return h.store.Stats() }
 
+// OnlineBackup creates a verified, bounded, cancellable SQLite snapshot on a
+// dedicated read-only WAL connection without blocking the serialized writer.
+func (h *Host) OnlineBackup(ctx context.Context, destination string, opts engine.OnlineBackupOptions) (engine.OnlineBackupReceipt, error) {
+	if h == nil || h.closed.Load() {
+		return engine.OnlineBackupReceipt{}, errors.New("storage: owner is closed")
+	}
+	return h.store.OnlineBackup(ctx, destination, opts)
+}
+
 // Close stops every exposure, then the owner. Caller cancellation bounds
 // waiting, not ownership: the owner keeps its DB lease until admitted calls
 // quiesce, including after a shutdown timeout. Concurrent calls join one

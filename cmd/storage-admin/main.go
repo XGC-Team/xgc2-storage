@@ -24,21 +24,25 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("storage-admin: check | stats | checkpoint | backup | compact | upgrade-coredata-13-to-14 | upgrade-coredata-14-to-15")
+		return errors.New("storage-admin: check | stats | checkpoint | backup | online-backup | compact | upgrade-coredata-13-to-14 | upgrade-coredata-14-to-15")
 	}
 	operation := os.Args[1]
 	switch operation {
-	case "check", "stats", "checkpoint", "backup", "compact", "upgrade-coredata-13-to-14", "upgrade-coredata-14-to-15":
+	case "check", "stats", "checkpoint", "backup", "online-backup", "compact", "upgrade-coredata-13-to-14", "upgrade-coredata-14-to-15":
 	default:
 		return errors.New("storage-admin: unknown operation")
 	}
 	flags := flag.NewFlagSet(operation, flag.ContinueOnError)
 	var path, manifest, destination string
 	var maxDBBytes int64
+	var pagesPerStep int
+	var stepSleep time.Duration
 	flags.StringVar(&path, "db", "", "explicit offline database grant")
 	flags.Int64Var(&maxDBBytes, "max-db-bytes", 1<<30, "finite owner database capacity in bytes")
 	flags.StringVar(&manifest, "manifest", "", "deployment manifest of the database")
 	flags.StringVar(&destination, "destination", "", "absent backup destination in private managed directory")
+	flags.IntVar(&pagesPerStep, "pages-per-step", 512, "bounded SQLite pages per online-backup step")
+	flags.DurationVar(&stepSleep, "step-sleep", time.Millisecond, "yield sleep between online-backup steps (negative disables)")
 	if e := flags.Parse(os.Args[2:]); e != nil {
 		return e
 	}
@@ -48,7 +52,7 @@ func run() error {
 	if flags.NArg() != 0 {
 		return errors.New("storage-admin: unexpected positional arguments")
 	}
-	needsBackup := operation == "backup" || operation == "compact" || operation == "upgrade-coredata-13-to-14" || operation == "upgrade-coredata-14-to-15"
+	needsBackup := operation == "backup" || operation == "online-backup" || operation == "compact" || operation == "upgrade-coredata-13-to-14" || operation == "upgrade-coredata-14-to-15"
 	if needsBackup && (!filepath.IsAbs(destination) || filepath.Clean(destination) != destination || filepath.Ext(destination) != ".db" || strings.ContainsAny(destination, "\x00?#")) {
 		return errors.New("storage-admin: canonical absolute backup .db destination required")
 	}
@@ -106,6 +110,11 @@ func run() error {
 		result, e = store.Checkpoint(ctx)
 	case "backup":
 		result, e = store.Backup(ctx, destination)
+	case "online-backup":
+		result, e = store.OnlineBackup(ctx, destination, engine.OnlineBackupOptions{
+			PagesPerStep: int32(pagesPerStep),
+			StepSleep:    stepSleep,
+		})
 	}
 	if e != nil {
 		return e
