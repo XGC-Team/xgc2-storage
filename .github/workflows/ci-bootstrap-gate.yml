@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   check:
-    uses: XGC-Team/xgc-images/.github/workflows/reusable-check-ci-bootstrap.yml@master
+    uses: XGC-Team/xgc-images/.github/workflows/reusable-check-ci-bootstrap.yml@38b4cccfbcb4d55e1bd0779c835334cb299ff8ab
